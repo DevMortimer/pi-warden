@@ -68,14 +68,18 @@ test("trace panel: never renders maker credit", () => {
   assert.equal(rendered.includes("@devmortimer"), false);
 });
 
-test("config panel: a bracketed paste fills the edited text field", () => {
+test("config panel: bracketed paste edits text without control characters", () => {
   const panel = new ConfigPanel(defaultConfig(), theme, { close() {}, unfocus() {} }, () => {}, undefined, {});
-  panel.setViewport(40);
-  const selected = () => panel.render(160).find(line => line.includes("> timeoutMs"));
-  for (let index = 0; index < 40 && !selected(); index++) panel.handleInput!("\x1b[B");
-  panel.handleInput!("\r");
-  for (const _ of "5000") panel.handleInput!("\x7f");
-  panel.handleInput!("\x1b[200~7500\x1b[201~");
-  panel.handleInput!("\r");
-  assert.match(selected() ?? "", /timeoutMs 7500 \*$/);
+  assert.ok(panel.handleInput);
+  panel.setViewport(200);
+  const rows = panel.render(160);
+  const selected = rows.findIndex(row => row.includes("> "));
+  const target = rows.findIndex(row => /timeoutMs\s+\d+/.test(row));
+  assert.ok(target >= selected && selected >= 0);
+  for (let row = selected; row < target; row++) panel.handleInput("\x1b[B");
+  panel.handleInput("\r");
+  for (let digit = 0; digit < String(defaultConfig().timeoutMs).length; digit++) panel.handleInput("\x7f");
+  panel.handleInput("\x1b[200~7\t5\n0\x000\x7f\x1b[201~");
+  panel.handleInput("\r");
+  assert.match(panel.render(160).join("\n"), /> timeoutMs 7500 \*/);
 });

@@ -375,9 +375,11 @@ class ConfigPanel implements Component {
 
   handleInput(data: string): void {
     const { entries, draft } = this;
-    // Both hosts deliver a paste as one bracketed string; only a text field takes it, minus control characters.
     if (data.startsWith("\x1b[200~")) {
-      if (draft?.type === "text") { draft.buffer += data.slice(6).replace("\x1b[201~", "").replace(/[\x00-\x1f\x7f]/g, ""); this.requestRender(); }
+      if (draft?.type === "text") {
+        draft.buffer += data.slice(6).replace(/\x1b\[201~$/, "").replace(/[\x00-\x1f\x7f]/g, "");
+        this.requestRender();
+      }
       return;
     }
     if (data === "q" || matchesKey(data, Key.ctrl("c"))) { this.actions.close(); return; }
