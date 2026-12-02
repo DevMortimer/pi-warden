@@ -6,7 +6,9 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 ## Unreleased
 
-<!-- Empty. Next release starts here. -->
+### Added
+
+- OpenCode server plugin for project rules. After a successful `write` or `edit`, the next model request includes the tool result and any feedback on the written content or applied edits.
 
 ## 2.18.2
 

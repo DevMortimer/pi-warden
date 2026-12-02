@@ -1,16 +1,15 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { WardenConfig } from "../config.js";
-import { redact } from "../redact.js";
-import { describeTarget, EDIT_TEXT_LIMIT, MAX_EDITS, projectPath } from "../rules.js";
-import type { EditView, RulesTarget } from "../rules.js";
+import { describeTarget, projectPath } from "../rules.js";
+import type { RulesTarget } from "../rules.js";
 import { makeAttempt } from "../stuck.js";
 import type { Attempt } from "../stuck.js";
 import { parsePatch } from "./apply-patch.js";
 import type { PatchHunk } from "./apply-patch.js";
 import { checkRecord, doneActive, promptHook, sessionOf, stopHook } from "./done-check.js";
 import type { OwnerOutput } from "./done-check.js";
-import { feedback, globalConfig, RulesRun } from "./headless.js";
+import { changedLinesTarget, feedback, globalConfig, RulesRun } from "./headless.js";
 import type { HookOutput } from "./headless.js";
 import { HostState } from "./state.js";
 import { stuckActive, stuckNotice } from "./stuck-check.js";
@@ -24,8 +23,6 @@ const CODEX_EVENTS = ["PostToolUse", "UserPromptSubmit", "Stop"] as const;
 /** Files of one patch judged together, in parallel, inside the hook deadline; the rest are named, not judged. */
 const MAX_PATCH_FILES = 4;
 
-const sample = (lines: readonly string[]): string => redact(lines.join("\n")).slice(0, EDIT_TEXT_LIMIT);
-
 /**
  * The change one hunk made, read from the patch alone. `PostToolUse` runs only after the whole patch applied, so each
  * chunk's lines are what the file held and now holds there; the context is the patch's own context lines. A deleted
@@ -37,12 +34,7 @@ async function hunkTarget(hunk: PatchHunk, cwd: string, project: string): Promis
   const path = file === undefined ? undefined : projectPath(file, project);
   if (!path) return undefined;
   if (hunk.kind === "add") return describeTarget("write", { path: file, content: hunk.contents }, project);
-  // Empty additions stay edits, so a chunk that only deletes required content can be judged.
-  const edits: EditView[] = hunk.chunks.slice(0, MAX_EDITS).map((chunk, index) => ({
-    id: `edit_${index + 1}`, before: sample(chunk.oldLines), after: sample(chunk.newLines), newText: sample(chunk.added),
-  }));
-  const more = hunk.chunks.length - MAX_EDITS;
-  return { tool: "edit", path, edits, ...(more > 0 ? { moreEdits: more } : {}) };
+  return changedLinesTarget(path, hunk.chunks);
 }
 
 /** A patch changes the project when a file it adds, updates, moves or deletes lies inside it, judged by path as Pi judges a write. */

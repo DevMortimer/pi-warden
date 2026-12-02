@@ -9,16 +9,29 @@ import { connectWardenS1, createWardenS1Judge, resolveLocalWardenS1, WardenS1Ses
 import { loadConfig, userConfigPath } from "../config.js";
 import type { RulesConfig, WardenConfig } from "../config.js";
 import { redact } from "../redact.js";
-import { evaluateRulesTarget, FALLBACK_FILES, pathNotes, pathNoteSteer, RuleStore, RULES_FILE, rulesCapNotice, rulesSteer, skipReason } from "../rules.js";
+import { EDIT_TEXT_LIMIT, evaluateRulesTarget, FALLBACK_FILES, MAX_EDITS, pathNotes, pathNoteSteer, RuleStore, RULES_FILE, rulesCapNotice, rulesSteer, skipReason } from "../rules.js";
 import type { RulesTarget, RuleSet } from "../rules.js";
+import type { PatchChunk } from "./apply-patch.js";
 import type { HostName, HostState } from "./state.js";
 import { object, readText } from "./io.js";
 
 /** Claude Code and Codex read the same `PostToolUse` shape: context for the model after the call, never a hold. */
 export interface HookOutput { hookSpecificOutput?: { hookEventName: "PostToolUse"; additionalContext: string } }
 
+export const notesText = (notes: string[]): string => redact(notes.join("\n")).slice(0, 9000);
+
 export function feedback(notes: string[]): HookOutput {
-  return notes.length ? { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: redact(notes.join("\n")).slice(0, 9000) } } : {};
+  return notes.length ? { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: notesText(notes) } } : {};
+}
+
+/** Context present on both sides stays in the sample. A deletion-only hunk can still remove required content. */
+export function changedLinesTarget(path: string, chunks: readonly PatchChunk[]): RulesTarget {
+  const sample = (lines: readonly string[]): string => redact(lines.join("\n")).slice(0, EDIT_TEXT_LIMIT);
+  const edits = chunks.slice(0, MAX_EDITS).map((chunk, index) => ({
+    id: `edit_${index + 1}`, before: sample(chunk.oldLines), after: sample(chunk.newLines), newText: sample(chunk.added),
+  }));
+  const more = chunks.length - MAX_EDITS;
+  return { tool: "edit", path, edits, ...(more > 0 ? { moreEdits: more } : {}) };
 }
 
 const HOOKS: Record<HostName, () => Promise<(event: string, input: unknown, signal: AbortSignal, deadline: number) => Promise<HookOutput>>> = {

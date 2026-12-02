@@ -66,7 +66,7 @@ function storedAttempt(raw: unknown): Attempt | undefined {
 /** One directory per host session; every record in it is created exclusively, so parallel hook processes never rewrite a shared file. */
 export class HostState {
   readonly directory: string;
-  constructor(host: HostName, session: string, private readonly maxRequests: number, private readonly signal: AbortSignal) {
+  constructor(host: HostName | "opencode", session: string, private readonly maxRequests: number, private readonly signal: AbortSignal) {
     this.directory = join(defaultHostDirs().agentDir, "pi-warden", "state", host, digest(session));
   }
 
