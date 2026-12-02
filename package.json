@@ -58,6 +58,9 @@
     ],
     "image": "https://raw.githubusercontent.com/DevMortimer/pi-warden/main/docs/preview.png"
   },
+  "omp": {
+    "extensions": ["./extensions/omp.js"]
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/prune-dist.mjs",
     "typecheck": "tsc --noEmit",

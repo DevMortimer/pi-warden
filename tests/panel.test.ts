@@ -67,3 +67,15 @@ test("trace panel: never renders maker credit", () => {
   assert.equal(rendered.includes(WARDEN_S1_CREDIT), false);
   assert.equal(rendered.includes("@devmortimer"), false);
 });
+
+test("config panel: a bracketed paste fills the edited text field", () => {
+  const panel = new ConfigPanel(defaultConfig(), theme, { close() {}, unfocus() {} }, () => {}, undefined, {});
+  panel.setViewport(40);
+  const selected = () => panel.render(160).find(line => line.includes("> timeoutMs"));
+  for (let index = 0; index < 40 && !selected(); index++) panel.handleInput!("\x1b[B");
+  panel.handleInput!("\r");
+  for (const _ of "5000") panel.handleInput!("\x7f");
+  panel.handleInput!("\x1b[200~7500\x1b[201~");
+  panel.handleInput!("\r");
+  assert.match(selected() ?? "", /timeoutMs 7500 \*$/);
+});
