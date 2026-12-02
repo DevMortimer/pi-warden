@@ -1,9 +1,10 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parsePatch } from "diff";
+import type { WardenConfig } from "../config.js";
 import { describeTarget, projectPath } from "../rules.js";
 import type { RulesTarget } from "../rules.js";
-import { changedLinesTarget, globalConfig, notesText, RulesRun } from "./headless.js";
+import { changedLinesTarget, globalConfig, headlessTimeoutMs, notesText, RulesRun } from "./headless.js";
 import { FILE_BYTES, object } from "./io.js";
 import { HostState } from "./state.js";
 
@@ -22,12 +23,23 @@ export type AfterEvent = {
 } & ({ readonly status: "completed"; result: ToolResult } | { readonly status: "error" });
 
 interface PluginContext {
-  location: { project: { id: string; directory: string } };
-  session: { get(input: { sessionID: string }): Promise<{ projectID: string; location: { directory: string } }> };
+  location: { workspaceID?: string; project: { id: string; directory: string } };
+  session: { get(input: { sessionID: string }): Promise<{ projectID: string; location: { directory: string; workspaceID?: string } }> };
   tool: { hook(name: "execute.after", listener: (event: AfterEvent) => Promise<void>): Promise<unknown> };
 }
 
 const RULES_DEADLINE_MS = 8000;
+const MAX_RULES_DEADLINE_MS = 60_000;
+
+export function rulesDeadlineMs(config: WardenConfig): number {
+  return Math.min(MAX_RULES_DEADLINE_MS, Math.max(RULES_DEADLINE_MS, headlessTimeoutMs(config) + 2000));
+}
+
+function stringifyOutput(output: unknown): string {
+  if (typeof output === "string") return output;
+  try { return JSON.stringify(output) ?? String(output); }
+  catch { return String(output); }
+}
 
 /** OpenCode supplies the applied diff even when its edit tool matched the requested text with different whitespace. */
 export async function openCodeTarget(tool: string, input: unknown, result: ToolResult, project: string, directory = project): Promise<RulesTarget | undefined> {
@@ -55,11 +67,18 @@ export async function openCodeTarget(tool: string, input: unknown, result: ToolR
   return changedLinesTarget(path, chunks);
 }
 
-async function noteFor(ctx: PluginContext, event: Extract<AfterEvent, { status: "completed" }>, signal: AbortSignal): Promise<string> {
+async function noteFor(
+  ctx: PluginContext,
+  event: Extract<AfterEvent, { status: "completed" }>,
+  signal: AbortSignal,
+  extendDeadline: (ms: number) => void,
+): Promise<string> {
+  if (ctx.location.workspaceID) return "";
   const config = await globalConfig(signal);
   if (!config.enabled || !config.rules.enabled) return "";
+  extendDeadline(rulesDeadlineMs(config));
   const session = await ctx.session.get({ sessionID: event.sessionID });
-  if (session.projectID !== ctx.location.project.id) return "";
+  if (session.projectID !== ctx.location.project.id || session.location.workspaceID) return "";
   const project = await realpath(ctx.location.project.directory);
   const directory = await realpath(session.location.directory);
   if (directory !== project && !projectPath(directory, project)) return "";
@@ -77,13 +96,19 @@ export default {
     await ctx.tool.hook("execute.after", async event => {
       if (event.status !== "completed" || (event.tool !== "write" && event.tool !== "edit")) return;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), RULES_DEADLINE_MS);
+      const startedAt = Date.now();
+      let timer = setTimeout(() => controller.abort(), RULES_DEADLINE_MS);
+      const extendDeadline = (ms: number): void => {
+        if (ms <= RULES_DEADLINE_MS || controller.signal.aborted) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => controller.abort(), Math.max(0, ms - (Date.now() - startedAt)));
+      };
       let note: string;
       try {
         const expired = new Promise<never>((_, reject) => {
           controller.signal.addEventListener("abort", () => reject(new Error("Deadline reached.")), { once: true });
         });
-        note = await Promise.race([noteFor(ctx, event, controller.signal), expired]);
+        note = await Promise.race([noteFor(ctx, event, controller.signal, extendDeadline), expired]);
       } catch {
         note = "pi-warden: project rules could not be checked for this change.";
       } finally {
@@ -95,7 +120,7 @@ export default {
         event.result = { ...event.result, content: [...content, { type: "text", text: note }] };
       } else {
         // OpenCode renders the output itself when the result has no content blocks.
-        const text = typeof content === "string" ? content : typeof output === "string" ? output : String(JSON.stringify(output));
+        const text = typeof content === "string" ? content : stringifyOutput(output);
         event.result = { ...event.result, content: text ? `${text}\n\n${note}` : note };
       }
     });
