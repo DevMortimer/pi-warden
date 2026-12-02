@@ -1,6 +1,6 @@
 {
   "name": "pi-warden",
-  "version": "2.18.2",
+  "version": "2.19.0",
   "description": "Zero-key runtime guardrails for Pi, Claude Code, and Codex — blocks destructive commands and secret exfiltration, enforces project rules, and breaks agent loops.",
   "type": "module",
   "license": "MIT",
@@ -41,6 +41,10 @@
     "./extension": {
       "types": "./dist/extension.d.ts",
       "import": "./dist/extension.js"
+    },
+    "./server": {
+      "types": "./dist/hosts/opencode.d.ts",
+      "import": "./dist/hosts/opencode.js"
     },
     "./package.json": "./package.json"
   },
@@ -98,6 +102,7 @@
     "typescript": "^6.0.0"
   },
   "dependencies": {
+    "diff": "8.0.4",
     "pi-typesafe": "^0.16.0"
   }
 }

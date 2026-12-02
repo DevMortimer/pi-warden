@@ -10,6 +10,7 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const ENTRY_POINTS = [
   "dist/hosts/claude.js",
   "dist/hosts/codex.js",
+  "dist/hosts/opencode.js",
   "dist/hosts/headless.js",
   "dist/rules-file.js",
   "dist/ask-gate.js",

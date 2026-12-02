@@ -12,6 +12,7 @@
 Want semantic judgment on top? Run `/warden enable` to add [Jev](https://typesafe.ai) as optional semantic toppings (`~1` request per coding turn thanks to 95%-frugal gating): it judges subtle prose rules, unverified "done" claims, non-pattern irreversible actions, and smoothly declassifies routine developer pushes when the taint firewall would otherwise fail closed offline.
 
 It runs inside [Pi](https://github.com/earendil-works/pi), and as hooks in Claude Code and Codex.
+OpenCode can also show project-rule feedback after file writes and edits.
 
 > **Local [Warden-S1](https://ryanjoshuagapac.com/writing/warden-s1), strictly opt-in:** set `"typesafeBackend": "warden-s1"` (or `"auto"`) and run `/warden model download`, and the semantic checks run **on this machine at `$0`**: no key, no consent screen, nothing leaves `127.0.0.1`. One shared daemon serves every Pi session and pages idle ones to RAM and disk; each session's transcript is warmed behind the turn, so a judged call encodes only what is new. A probe that lands within `0.08` of `0.50` abstains (`insufficient evidence in transcript`) instead of holding, and a hold cites the turn it points at (`Locus: Turn #63 (tiny_fetch, …)`). The default stays `"cloud"`: nothing is downloaded and nothing changes until you ask. Open Apache-2.0 weights: [`Warden-S1-752M-MLX-4bit`](https://huggingface.co/DevMortimer/Warden-S1-752M-MLX-4bit) `415.5 MiB` · [`Warden-S1-752M-ONNX-Int4`](https://huggingface.co/DevMortimer/Warden-S1-752M-ONNX-Int4) `461.3 MiB` · [`Warden-S1-752M`](https://huggingface.co/DevMortimer/Warden-S1-752M); benchmarks in [`eval/reports/2026-11-23-warden-s1-live-eval`](eval/reports/2026-11-23-warden-s1-live-eval/README.md). See [Local Warden-S1](docs/guards.md#local-warden-s1).
 
@@ -176,6 +177,18 @@ pi-warden init claude      # or: pi-warden init codex
 ```
 
 Add `--project` to install into the project's own settings instead of user settings. `pi-warden uninstall` removes exactly the entries it added. See [docs/claude-code.md](docs/claude-code.md) and [docs/codex.md](docs/codex.md).
+
+## OpenCode
+
+Add `pi-warden` to `plugins` in your project or global `opencode.json` and restart OpenCode. This uses the server plugin API tested with OpenCode 2.4.3.
+
+```json
+{
+  "plugins": ["pi-warden"]
+}
+```
+
+After a successful `write` or `edit`, the next model request receives the original tool result and any project-rule feedback. An edit is checked against the hunks OpenCode actually applied. The plugin uses the [headless rules configuration](docs/claude-code.md), including project rules from `pi-warden.md`, the selected backend and the per-session request budget. Remove the entry and restart OpenCode to uninstall.
 
 ## What leaves your machine
 
