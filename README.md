@@ -34,7 +34,9 @@ When you want the optional semantic judge on top:
 /warden status     what is guarded, what is on, and what this session spent
 ```
 
-Needs Pi 0.85.1 or newer and Node 22.19 or newer. Also runs on oh-my-pi.
+Needs Pi 0.85.1 or newer and Node 22.19 or newer. OMP 19.4.1 uses a separate native entry: `omp plugin install npm:pi-warden`. Other OMP versions are not yet covered. OMP trace/config panels are focused overlays; Escape closes them and restores editor input. Pi keeps its non-capturing sidebars.
+
+The OMP entry requires the forthcoming official pi-typesafe release exporting `pi-typesafe/login`; the dependency range must be updated to that published release before this entry can ship. No fork or main-branch dependency is used. Credential storage remains shared with Pi (`~/.pi/agent/pi-typesafe`, or `PI_CODING_AGENT_DIR/pi-typesafe` when set); Warden configuration stays host-local.
 
 `/warden enable` shows exactly what will be sent before anything leaves your machine, and the choice stays until `/warden disable`. Headless runs take consent from the environment instead: `PI_WARDEN_ENABLED=1` and `TYPESAFE_API_KEY`.
 
