@@ -4315,6 +4315,8 @@ export default function wardenExtension(host: ExtensionAPI): void {
           const reportPath = join(ctx.cwd, ".pi-warden", "audit-report.html");
           const preSnapshot = snapshotReport(reportPath);
           auditRunning = true;
+          let sent = true;
+          let startedTurn = false;
           if (ctx.hasUI) ctx.ui.notify("pi-warden: Running workspace audit...", "info");
           try {
             for (let attempt = 0; attempt < 40; attempt++) {
@@ -4324,6 +4326,7 @@ export default function wardenExtension(host: ExtensionAPI): void {
             const { started, ended } = injectRun(prompt);
             pi.sendUserMessage(prompt);
             if (await started) {
+              startedTurn = true;
               await ended;
               await awaitHostIdle(ctx);
             } else {
@@ -4331,10 +4334,22 @@ export default function wardenExtension(host: ExtensionAPI): void {
               injectedRun = undefined;
             }
           } catch (err) {
+            sent = false;
+            // Clear the 30s start timer and gate if sendUserMessage threw before a run started.
+            if (injectedRun?.prompt === prompt) {
+              injectedRun.release("start");
+              injectedRun.release("end");
+              injectedRun = undefined;
+            }
             const detail = err instanceof Error ? err.message : String(err);
             report(`pi-warden audit failed: ${detail}.`, "error");
           } finally {
             auditRunning = false;
+          }
+          if (!sent) return;
+          if (!startedTurn) {
+            report("pi-warden audit did not start: no model turn started (no model, or another extension handled it).", "warning");
+            return;
           }
           const outcome = reportOutcome(preSnapshot, snapshotReport(reportPath));
           switch (outcome) {

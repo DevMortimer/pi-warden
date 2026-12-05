@@ -121,6 +121,7 @@ const shownNotices = async (): Promise<Array<{ guard: string; message: { customT
 const reportedFor = async (kinds: readonly string[]): Promise<RecordedEntry[]> =>
   (await recordedSince()).filter(entry => entry.details.some(detail => kinds.some(kind => detail === `guards: ${kind}` || detail.startsWith(`guards: ${kind},`) || detail.endsWith(`, ${kind}`))));
 const sentUserMessages: Array<string> = [];
+let sendUserMessageError: Error | undefined;
 const requests: Array<{ model?: string; state: Record<string, unknown>; questions: Record<string, { type: string }> }> = [];
 /** Where each judgment request went, and with what Authorization header, so a backend test can see the wire. */
 const requestUrls: string[] = [];
@@ -348,7 +349,10 @@ before(async () => {
   assert.deepEqual([...extension.tools.keys()], ["warden_remember", "warden_loops", "warden_recall"], "pi-warden registers its lesson, loops, and recall tools");
   // The runtime's action methods throw until Pi's runner binds them; capture steer messages instead.
   result.runtime.sendMessage = (message, options) => { sentMessages.push({ message: message as { customType: string; content: string }, ...(options ? { options: options as Record<string, unknown> } : {}) }); };
-  result.runtime.sendUserMessage = (content: string | unknown[]) => { sentUserMessages.push(typeof content === "string" ? content : JSON.stringify(content)); };
+  result.runtime.sendUserMessage = (content: string | unknown[]) => {
+    if (sendUserMessageError) throw sendUserMessageError;
+    sentUserMessages.push(typeof content === "string" ? content : JSON.stringify(content));
+  };
   // Custom entries land in the session log, out of the model's context; capture them the way Pi's runner would store them.
   result.runtime.appendEntry = (customType: string, data?: unknown) => { appended.push({ customType, data }); };
 });
@@ -359,6 +363,7 @@ beforeEach(async () => {
   // Tests that point the trace at their own directory delete the variable afterwards, so every test sets it again.
   process.env.PI_WARDEN_TRACE_DIR = join(temporary, "trace");
   notices.length = 0; widgets.length = 0; confirms.length = 0; busEvents.length = 0;
+  sentUserMessages.length = 0; sendUserMessageError = undefined;
   confirmResult = true; editorText = undefined; networkCalls = 0; failNetwork = false; hangNetwork = false; failStatus = undefined; prompt = "Run the test suite";
   keyPrompts = 0; keyInput = undefined; modelListCalls = 0; reportBaseline = (await recordedSince()).length; requests.length = 0; requestUrls.length = 0; requestAuth.length = 0;
   answeredRequests = 0; supervisionClaims = 0; judgeGate = undefined; releaseJudge = undefined; appended.length = 0;
@@ -3015,6 +3020,143 @@ test("/warden init waits for the agent run it injected, not for the idle agent",
   const msg = (await shownNotices()).find(m => /did not create|created/.test(m.message.content));
   assert.ok(msg, "the command reports the disk state after the run");
   assert.match(msg.message.content, /did not create/, "the sendUserMessage stub is a no-op, so the honest report is that the file is absent");
+});
+
+test("/warden audit refuses headless sessions and respects a declined confirmation", async () => {
+  const project = join(temporary, "audit-guards");
+  await mkdir(project, { recursive: true });
+  await writeFile(join(project, "package.json"), "{}");
+  await writeFile(join(project, "index.ts"), "export const x = 1;\n");
+
+  reportBaseline = (await recordedSince()).length;
+  await runCommand("audit", context({ cwd: project, hasUI: false }));
+  assert.equal(sentUserMessages.length, 0, "headless /warden audit sends nothing");
+  assert.equal(confirms.length, 0, "headless /warden audit does not open a confirm dialog");
+  const headlessMsg = (await shownNotices()).find(m => /Audit needs an interactive session to run\./.test(m.message.content));
+  assert.ok(headlessMsg, "headless /warden audit warns that an interactive session is required");
+
+  notices.length = 0;
+  confirms.length = 0;
+  confirmResult = false;
+  await runCommand("audit", context({ cwd: project }));
+  assert.equal(confirms.length, 1, "interactive /warden audit prompts for confirmation");
+  assert.match(confirms[0]!.title, /Run workspace audit\?/);
+  assert.equal(sentUserMessages.length, 0, "declining confirmation sends nothing");
+  assert.equal(notices.length, 0, "declining confirmation returns quietly");
+});
+
+test("/warden audit discovers root-level source files, guards operator input, and reports missing, written, and stale outcomes", async () => {
+  const project = join(temporary, "audit-root-layout");
+  await mkdir(project, { recursive: true });
+  await writeFile(join(project, "package.json"), "{}");
+  await writeFile(join(project, "index.ts"), "export const x = 1;\n");
+  await writeFile(join(project, "worker.py"), "def run():\n    return 1\n");
+  await writeFile(join(project, "deploy.sh"), "#!/bin/sh\necho ok\n");
+
+  const ctx = context({ cwd: project });
+  const inputHandlers = extension.handlers.get("input") ?? [];
+  assert.equal(inputHandlers.length, 1);
+  const inputHandler = inputHandlers[0] as (event: Record<string, unknown>, ctx: unknown) => Promise<{ action?: string } | undefined>;
+
+  // 1. Missing report after a completed turn.
+  const missingRun = runCommand("audit", ctx);
+  while (sentUserMessages.length < 1) await new Promise(resolve => setImmediate(resolve));
+  const sentPrompt = sentUserMessages.at(-1)!;
+  assert.match(sentPrompt, /# Workspace Audit — audit-root-layout/);
+  assert.match(sentPrompt, /- audit-root-layout \(3 source files, manifest: package\.json\)/, "root-level source files are counted in the delivered prompt");
+
+  const ownInput = await Reflect.apply(inputHandler, undefined, [{ type: "input", text: sentPrompt, source: "extension" }, ctx]);
+  assert.ok(!ownInput || ownInput.action === "continue", "extension-sourced audit prompt passes the input guard");
+  const blockedOperator = await Reflect.apply(inputHandler, undefined, [{ type: "input", text: "operator message", source: "interactive" }, ctx]);
+  assert.equal(blockedOperator?.action, "handled", "operator input is blocked while audit is running");
+  assert.ok(notices.some(n => n.level === "warning" && /running an audit/.test(n.text)), "operator receives busy warning");
+
+  await fire("before_agent_start", { prompt: sentPrompt }, ctx);
+  await fire("agent_end", { messages: [] }, ctx);
+  await missingRun;
+  assert.equal(notices.at(-1)?.text, "Agent did not write an audit report. The model may have reported findings in chat instead.");
+  const afterOperator = await Reflect.apply(inputHandler, undefined, [{ type: "input", text: "operator message", source: "interactive" }, ctx]);
+  assert.ok(!afterOperator || afterOperator.action === "continue", "operator input is unblocked after audit finishes");
+
+  // 2. Written report when .pi-warden/audit-report.html is created during the turn.
+  const reportPath = join(project, ".pi-warden", "audit-report.html");
+  const writtenRun = runCommand("audit", ctx);
+  while (sentUserMessages.length < 2) await new Promise(resolve => setImmediate(resolve));
+  await mkdir(join(project, ".pi-warden"), { recursive: true });
+  await writeFile(reportPath, "<html><body>audit</body></html>\n");
+  await fire("before_agent_start", { prompt: sentUserMessages.at(-1) }, ctx);
+  await fire("agent_end", { messages: [] }, ctx);
+  await writtenRun;
+  assert.equal(notices.at(-1)?.text, `Audit report written to ${reportPath}`);
+
+  // 3. Stale report when .pi-warden/audit-report.html already existed and was not updated.
+  const staleRun = runCommand("audit", ctx);
+  while (sentUserMessages.length < 3) await new Promise(resolve => setImmediate(resolve));
+  await fire("before_agent_start", { prompt: sentUserMessages.at(-1) }, ctx);
+  await fire("agent_end", { messages: [] }, ctx);
+  await staleRun;
+  assert.equal(notices.at(-1)?.text, "Audit finished but the report file was not updated — the agent may have reported findings in chat instead.");
+});
+
+test("/warden audit warns and skips outcome reporting when no model turn starts", async (t) => {
+  const project = join(temporary, "audit-never-started");
+  await mkdir(project, { recursive: true });
+  await writeFile(join(project, "package.json"), "{}");
+  await writeFile(join(project, "index.ts"), "export const x = 1;\n");
+
+  const ctx = context({ cwd: project });
+  const inputHandlers = extension.handlers.get("input") ?? [];
+  const inputHandler = inputHandlers[0] as (event: Record<string, unknown>, ctx: unknown) => Promise<{ action?: string } | undefined>;
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const auditRun = runCommand("audit", ctx);
+    while (sentUserMessages.length === 0) await new Promise(resolve => setImmediate(resolve));
+    const blockedOperator = await Reflect.apply(inputHandler, undefined, [{ type: "input", text: "wait", source: "interactive" }, ctx]);
+    assert.equal(blockedOperator?.action, "handled", "operator input is held while waiting for the turn to start");
+    t.mock.timers.tick(30_000);
+    await auditRun;
+  } finally {
+    t.mock.timers.reset();
+  }
+
+  assert.ok(
+    notices.some(n => n.level === "warning" && /did not start: no model turn started/.test(n.text)),
+    `expected warning when no model turn started, got: ${JSON.stringify(notices)}`,
+  );
+  assert.equal(
+    notices.some(n => /Agent did not write an audit report|Audit finished|Audit report written to/.test(n.text)),
+    false,
+    `never-started audit must not fall through to reportOutcome, got: ${JSON.stringify(notices)}`,
+  );
+  const afterOperator = await Reflect.apply(inputHandler, undefined, [{ type: "input", text: "after", source: "interactive" }, ctx]);
+  assert.ok(!afterOperator || afterOperator.action === "continue", "busy flag clears after never-started timeout");
+});
+
+test("/warden audit emits only the send error and skips outcome reporting when sendUserMessage throws", async () => {
+  const project = join(temporary, "audit-send-error");
+  await mkdir(project, { recursive: true });
+  await writeFile(join(project, "package.json"), "{}");
+  await writeFile(join(project, "index.ts"), "export const x = 1;\n");
+
+  const ctx = context({ cwd: project });
+  const inputHandlers = extension.handlers.get("input") ?? [];
+  const inputHandler = inputHandlers[0] as (event: Record<string, unknown>, ctx: unknown) => Promise<{ action?: string } | undefined>;
+
+  sendUserMessageError = new Error("no model configured");
+  await runCommand("audit", ctx);
+
+  assert.ok(
+    notices.some(n => n.level === "error" && /pi-warden audit failed: no model configured\./.test(n.text)),
+    `expected error notice on send failure, got: ${JSON.stringify(notices)}`,
+  );
+  assert.equal(
+    notices.some(n => /Agent did not write an audit report|Audit finished|Audit report written to/.test(n.text)),
+    false,
+    `send failure must not fall through to reportOutcome, got: ${JSON.stringify(notices)}`,
+  );
+  const afterOperator = await Reflect.apply(inputHandler, undefined, [{ type: "input", text: "after", source: "interactive" }, ctx]);
+  assert.ok(!afterOperator || afterOperator.action === "continue", "busy flag clears after send failure");
 });
 
 test("/warden enable with an existing key does not prompt for one", async () => {
