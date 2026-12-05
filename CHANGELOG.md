@@ -6,6 +6,10 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 ## Unreleased
 
+<!-- Empty. Next release starts here. -->
+
+## 2.20.1
+
 ### Changed
 
 - Updated `pi-typesafe` dependency from `^0.16.0` to `^0.19.0` (`0.19.0` in lockfile), picking up OpenRouter app-attribution headers, reported OpenRouter billing cost tracking, filtered Decisions Jev model listing, OMP 19.4.1 login/host support, and OpenRouter response id/provider and session/trace forwarding.
