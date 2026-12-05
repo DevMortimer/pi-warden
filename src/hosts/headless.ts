@@ -15,13 +15,16 @@ import type { PatchChunk } from "./apply-patch.js";
 import type { HostName, HostState } from "./state.js";
 import { object, readText } from "./io.js";
 
+/** The events after a call whose context reaches the model. Claude names a failed call's own event; Codex has no such event. */
+export type AfterCallEvent = "PostToolUse" | "PostToolUseFailure";
+
 /** Claude Code and Codex read the same `PostToolUse` shape: context for the model after the call, never a hold. */
-export interface HookOutput { hookSpecificOutput?: { hookEventName: "PostToolUse"; additionalContext: string } }
+export interface HookOutput { hookSpecificOutput?: { hookEventName: AfterCallEvent; additionalContext: string } }
 
 export const notesText = (notes: string[]): string => redact(notes.join("\n")).slice(0, 9000);
 
-export function feedback(notes: string[]): HookOutput {
-  return notes.length ? { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: notesText(notes) } } : {};
+export function feedback(notes: string[], event: AfterCallEvent = "PostToolUse"): HookOutput {
+  return notes.length ? { hookSpecificOutput: { hookEventName: event, additionalContext: notesText(notes) } } : {};
 }
 
 /** Context present on both sides stays in the sample. A deletion-only hunk can still remove required content. */

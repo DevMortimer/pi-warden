@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkRun, isSleepPoll, pagingNudge, patternsOverlap, rangeRead, recheckNudge, searchNudge, searchRead, sleepNudge, WASTE_TIP, WasteTracker, withWasteTip, writtenPaths } from "../src/waste.js";
-import type { WasteCall, WasteConfig, WasteNudge } from "../src/waste.js";
+import { checkRun, isSleepPoll, pagingNudge, patternsOverlap, rangeRead, recheckNudge, searchNudge, searchRead, showsFailure, sleepNudge, WASTE_TIP, WasteTracker, wasteNudge, withWasteTip, writtenPaths } from "../src/waste.js";
+import type { WasteCall, WasteConfig, WasteDetector, WasteNudge } from "../src/waste.js";
 
 const config = (over: Partial<WasteConfig> = {}): WasteConfig => ({ enabled: true, tip: true, every: 20, sleep: true, paging: true, search: true, recheck: true, ...over });
 
@@ -158,6 +158,27 @@ test("waste writes: a write to the file between two reads voids the note", () =>
   assert.deepEqual(writtenPaths(call({ tool: "bash", input: { command: "cd src && cp a.ts b.ts" } })), ["/work/project/src/a.ts", "/work/project/src/b.ts"]);
   assert.deepEqual(writtenPaths(call({ tool: "read", input: { path: "src/a.ts" } })), []);
   assert.deepEqual(writtenPaths(call({ tool: "bash", input: { command: "git status --short" } })), []);
+  // A host's patch names every file it wrote, relative or absolute.
+  assert.deepEqual(writtenPaths(call({ tool: "apply_patch", input: { paths: ["src/a.ts", "/tmp/b.ts", ""] } })), ["/work/project/src/a.ts", "/tmp/b.ts"]);
+  assert.deepEqual(writtenPaths(call({ tool: "apply_patch", input: { paths: [] } })), []);
+});
+
+test("waste note choice: the first detector that fires and may, with the host's own one read", () => {
+  const asked: WasteDetector[] = [];
+  const refuse = (detector: WasteDetector) => { asked.push(detector); return false; };
+  assert.equal(wasteNudge([poll(), poll()], config(), refuse), undefined, "a refused slot gives no note");
+  assert.deepEqual(asked, ["sleep"], "only a detector that found its pattern is asked");
+  asked.length = 0;
+  assert.equal(wasteNudge([poll(), poll()], config({ sleep: false }), refuse), undefined);
+  assert.equal(wasteNudge([poll(), poll()], config({ enabled: false }), refuse), undefined);
+  assert.deepEqual(asked, [], "a detector that is off, or the whole guard, is never asked");
+  assert.equal(wasteNudge([poll(), poll()], config(), () => true)?.detector, "sleep");
+
+  const pages = ["1,40", "41,80", "81,120"].map(range => call({ tool: "bash", input: { command: `sed -n '${range}p' src/a.ts` } }));
+  assert.match(wasteNudge(pages, config(), () => true)?.text ?? "", /One `read` with offset=1, limit=120 returns the same lines\.$/, "Pi's read by default");
+  assert.match(wasteNudge(pages, config(), () => true, (offset, limit) => `\`sed -n '${offset},${offset + limit - 1}p'\``)?.text ?? "", /One `sed -n '1,120p'` returns the same lines\.$/);
+  assert.equal(showsFailure("ℹ tests 3\nℹ fail 1\n"), true);
+  assert.equal(showsFailure("ℹ tests 3\nℹ fail 0\n"), false);
 });
 
 test("waste rate limit: one note per detector per window of calls", () => {

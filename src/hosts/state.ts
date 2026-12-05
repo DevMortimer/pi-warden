@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { TypeSafeIntegrationError } from "pi-typesafe";
 import { defaultHostDirs } from "../host-dirs.js";
 import type { Attempt } from "../stuck.js";
+import type { WasteCall } from "../waste.js";
 import { object, readText } from "./io.js";
 
 export const digest = (value: string): string => createHash("sha256").update(value).digest("hex");
@@ -26,6 +27,12 @@ const ATTEMPT_LIMIT = 10_000;
 export const ATTEMPT_TEXT_LIMIT = 8000;
 /** An attempt with that output and its other clipped fields stays under this even when JSON escapes every character. */
 const ATTEMPT_BYTES = 96 * 1024;
+/** Calls of one agent the call-waste notes number in a session; past this they record nothing more for that agent. */
+const CALL_RECORD_LIMIT = 10_000;
+/** Characters of redacted command a call record keeps; a poll, a ranged read, a search or a check is far shorter. */
+export const CALL_COMMAND_LIMIT = 1000;
+/** A call record with its command, working directory and written paths stays under this. */
+const CALL_RECORD_BYTES = 64 * 1024;
 
 /** Empty exclusive markers are reservations, including when their creating process crashes. */
 function marker(path: string): boolean {
@@ -40,7 +47,7 @@ function marker(path: string): boolean {
 
 export type HostName = "claude" | "codex";
 
-type MarkerKind = "processed" | "sensitive" | "notice" | "evidence" | "done" | "attempt" | "repeat" | "stuck";
+type MarkerKind = "processed" | "sensitive" | "notice" | "evidence" | "done" | "attempt" | "repeat" | "stuck" | "call" | "waste";
 
 /** Each prompt numbers its own results, so a new prompt starts an empty window as in Pi. */
 const promptDirectory = (prompt: string): string => digest(prompt).slice(0, 16);
@@ -61,6 +68,17 @@ function storedAttempt(raw: unknown): Attempt | undefined {
     poll: raw.poll as boolean, text: raw.text as string, ...(raw.unreported === true ? { unreported: true as const } : {}),
     ...(object(change) ? { change: { path: change.path as string, added: change.added as number, removed: change.removed as number, diff: change.diff as string } } : {}),
   };
+}
+
+/** A call as the call-waste detectors read it: a command, or the paths a file tool wrote. Its result is folded into `failed`. */
+function storedCall(raw: unknown): WasteCall | undefined {
+  if (!object(raw) || raw.version !== 1 || typeof raw.tool !== "string" || !object(raw.input) || typeof raw.cwd !== "string" || typeof raw.failed !== "boolean") return undefined;
+  const { command, path, paths } = raw.input;
+  const input = raw.tool === "bash" ? typeof command === "string" && command.length <= CALL_COMMAND_LIMIT && { command }
+    : raw.tool === "write" || raw.tool === "edit" ? typeof path === "string" && { path }
+    : raw.tool === "apply_patch" ? Array.isArray(paths) && paths.every(item => typeof item === "string") && { paths }
+    : undefined;
+  return input ? { tool: raw.tool, input, cwd: raw.cwd, failed: raw.failed, result: "" } : undefined;
 }
 
 /** One directory per host session; every record in it is created exclusively, so parallel hook processes never rewrite a shared file. */
@@ -170,6 +188,39 @@ export class HostState {
       if (attempt) attempts.push(attempt);
     }
     return attempts;
+  }
+
+  /**
+   * One finished call of one agent of the session, numbered like the evidence records so the call-waste notes read the
+   * calls in the order their hooks finished. Unlike the stuck-check's results these span prompts, as Pi's window spans
+   * a session. Undefined for a replayed call, or when the agent has no free number left.
+   */
+  recordCall(agent: string | undefined, identity: string, call: WasteCall): number | undefined {
+    if (!this.once("call", identity)) return undefined;
+    const text = JSON.stringify({ version: 1, tool: call.tool, input: call.input, cwd: call.cwd, failed: call.failed });
+    if (Buffer.byteLength(text) > CALL_RECORD_BYTES) throw new Error("Call-waste record exceeds its byte limit.");
+    this.signal.throwIfAborted();
+    mkdirSync(join(this.directory, this.callPath(agent)), { recursive: true, mode: 0o700 });
+    return this.append(index => join(this.callPath(agent), `${index}.json`), text, CALL_RECORD_LIMIT);
+  }
+
+  /** The agent's calls numbered from `first` to `last`, oldest first. One a crashed hook left empty or invalid is skipped. */
+  async calls(agent: string | undefined, first: number, last: number): Promise<WasteCall[]> {
+    const calls: WasteCall[] = [];
+    for (let index = Math.max(0, first); index <= last; index++) {
+      const text = await readText(join(this.directory, this.callPath(agent), `${index}.json`), this.signal, CALL_RECORD_BYTES);
+      if (text === undefined) continue;
+      let raw: unknown;
+      try { raw = JSON.parse(text); }
+      catch { continue; }
+      const call = storedCall(raw);
+      if (call) calls.push(call);
+    }
+    return calls;
+  }
+
+  private callPath(agent: string | undefined): string {
+    return join("calls", digest(agent ?? "").slice(0, 16));
   }
 
   /** Records in the order they were claimed. A record a crashed hook left empty or invalid is not evidence. */

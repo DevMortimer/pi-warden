@@ -417,8 +417,8 @@ test("the done-check runs with rules off, needs consent, and records nothing whe
     for (const done of [{ enabled: false }, { nudge: false }]) {
       const off = await fixture();
       try {
-        // The stuck-check also records the prompt and every result, so it is off here too.
-        const offEnv = await judgeProject(off, { done, rules: { enabled: false }, stuck: { enabled: false } });
+        // The stuck-check also records the prompt and every result, and the call-waste notes every call, so both are off here too.
+        const offEnv = await judgeProject(off, { done, rules: { enabled: false }, stuck: { enabled: false }, waste: { enabled: false } });
         await changedProject(off, offEnv);
         await cli(off, ["hook", "codex", "PostToolUse"], bash(off, "npm test", PASSING, "bash-1"), offEnv);
         assert.equal((await cli(off, ["hook", "codex", "Stop"], stop(off, "Done."), offEnv)).stdout.trim(), "{}");
@@ -631,4 +631,79 @@ test("a stuck-check that throws keeps the rules feedback and the done-check evid
     assert.equal(JSON.parse(patched.stdout).systemMessage, undefined);
     assert.ok((await readdir(sessionDirectory(fx))).some(name => name.startsWith("evidence-")), "the done-check keeps the evidence of the same patch");
   } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+/** One shell result through the real CLI, and the model context it returned. */
+async function wasteRun(fx: Fixture, env: NodeJS.ProcessEnv, command: string, output: string, id: string): Promise<string | undefined> {
+  const run = await cli(fx, ["hook", "codex", "PostToolUse"], bash(fx, command, output, id), env);
+  assert.equal(run.code, 0, run.stderr);
+  const result = JSON.parse(run.stdout || "{}");
+  assert.equal(result.decision, undefined, "a waste note never blocks");
+  return result.hookSpecificOutput?.additionalContext;
+}
+
+/** Every call the waste notes stored for the session. */
+async function storedCalls(fx: Fixture): Promise<string[]> {
+  const entries = await readdir(join(sessionDirectory(fx), "calls"), { recursive: true, withFileTypes: true }).catch(() => []);
+  return entries.filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name));
+}
+
+test("adjacent shell page reads get the paging note with a shell read, and a patch that wrote the file between them voids it", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx, { rules: { enabled: false } });
+    const page = (range: string, id: string) => wasteRun(fx, env, `sed -n '${range}p' src/b.ts`, "line\n".repeat(60), id);
+    assert.equal(await page("1,60", "call-1"), undefined);
+    assert.equal(await page("61,120", "call-2"), undefined);
+    assert.match(await page("100,160", "call-3") ?? "", /^pi-warden: You read src\/b\.ts in 3 calls and the parts run from line 1 to 160 without a gap\. One `sed -n '1,160p'` of the file returns the same lines\.$/);
+    assert.deepEqual(await requests(env), [], "the notes are decided in code");
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+
+  const patched = await fixture();
+  try {
+    const env = await judgeProject(patched, { rules: { enabled: false } });
+    const page = (range: string, id: string) => wasteRun(patched, env, `sed -n '${range}p' src/b.ts`, "line\n".repeat(60), id);
+    await page("1,60", "call-1");
+    await page("61,120", "call-2");
+    // The paged file is the second of the patch: every file a patch writes is known, not only its first.
+    const patch = patchOf("*** Update File: src/a.ts", "@@", "-const a = 1;", "+const a = 2;", "*** Update File: src/b.ts", "@@", "-const b = 1;", "+const b = 2;");
+    const result = await cli(patched, ["hook", "codex", "PostToolUse"], payload(patched, patch, "patch-1"), env);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(context(result), "", "the patch has no note of its own");
+    assert.equal(await page("100,160", "call-3"), undefined, "the patch may have changed the lines read before it");
+    assert.equal((await storedCalls(patched)).length, 4);
+  } finally { await rm(patched.root, { recursive: true, force: true }); }
+});
+
+test("a filtered check re-run is reported from its output alone, and not after a run whose output showed a failure", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx);
+    assert.equal(await wasteRun(fx, env, "npm test 2>&1 | tail -3", PASSING, "call-1"), undefined);
+    assert.match(await wasteRun(fx, env, "npm test 2>&1 | grep -c 'not ok'", "0", "call-2") ?? "", /^pi-warden: You ran npm test 2 times and filtered the output each time\. Run it once without a pipe;/);
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+
+  const failing = await fixture();
+  try {
+    const env = await judgeProject(failing);
+    assert.equal(await wasteRun(failing, env, "npm test 2>&1 | tail -3", FAILING, "call-1"), undefined);
+    assert.equal(await wasteRun(failing, env, "npm test 2>&1 | grep -n 'not ok'", "1:not ok 1 - parses dates", "call-2"), undefined, "a failure to chase is not waste");
+  } finally { await rm(failing.root, { recursive: true, force: true }); }
+});
+
+test("the waste notes need no consent and record nothing when off, and the other checks keep the model's context to themselves", async () => {
+  const fx = await fixture();
+  try {
+    const env: NodeJS.ProcessEnv = { ...await judgeProject(fx), PI_WARDEN_ENABLED: "" };
+    await wasteRun(fx, env, "sleep 20 && gh run view 7", "in_progress OUTPUT_ONLY_TEXT", "call-1");
+    assert.match(await wasteRun(fx, env, "sleep 20 && gh run view 7", "completed", "call-2") ?? "", /^pi-warden: You have waited 2 times in the last 2 calls\./);
+    for (const path of await storedCalls(fx)) assert.doesNotMatch(await readFile(path, "utf8"), /OUTPUT_ONLY_TEXT/, path);
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+
+  const off = await fixture();
+  try {
+    const env = await judgeProject(off, { waste: { enabled: false } });
+    for (const n of [1, 2, 3]) assert.equal(await bashRun(off, env, "sleep 20 && gh run view 7", `in_progress ${n}`, `call-${n}`), undefined);
+    assert.deepEqual(await storedCalls(off), []);
+  } finally { await rm(off.root, { recursive: true, force: true }); }
 });

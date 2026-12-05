@@ -185,8 +185,9 @@ function bashWriteTargets(segment: string): string[] {
 export function writtenPaths(call: WasteCall): string[] {
   const input = call.input;
   if (WRITE_TOOLS.has(call.tool)) {
-    const path = typeof input.path === "string" ? input.path : typeof input.file_path === "string" ? input.file_path : undefined;
-    return path ? [absolute(call.cwd, undefined, path)] : [];
+    // A patch can write several files; a host that reads one names them all in `paths`.
+    const paths: unknown[] = Array.isArray(input.paths) ? input.paths : [typeof input.path === "string" ? input.path : input.file_path];
+    return paths.filter((path): path is string => typeof path === "string" && path !== "").map(path => absolute(call.cwd, undefined, path));
   }
   if (call.tool === "bash" && typeof input.command !== "string") return [];
   const view = commandOf(call.tool, input);
@@ -336,8 +337,13 @@ function allAdjacent(reads: readonly RangeRead[]): boolean {
   return true;
 }
 
+/** The one read a paging note offers for `limit` lines from line `offset`; a host without Pi's `read` names its own. */
+export type OneRead = (offset: number, limit: number) => string;
+
+const PI_READ: OneRead = (offset, limit) => `\`read\` with offset=${offset}, limit=${limit}`;
+
 /** Fires on the 3rd adjacent range read of one file in the last `WASTE_WINDOW` calls with no write to it between. */
-export function pagingNudge(window: readonly WasteCall[]): WasteNudge | undefined {
+export function pagingNudge(window: readonly WasteCall[], oneRead: OneRead = PI_READ): WasteNudge | undefined {
   const current = window.at(-1);
   if (!current) return undefined;
   const trigger = rangeRead(current);
@@ -359,7 +365,7 @@ export function pagingNudge(window: readonly WasteCall[]): WasteNudge | undefine
   return {
     detector: "paging",
     subject: trigger.path,
-    text: `You read ${trigger.path} in ${reads.length} calls and the parts run from line ${lo} to ${hi} without a gap. One \`read\` with offset=${lo}, limit=${hi - lo + 1} returns the same lines.`,
+    text: `You read ${trigger.path} in ${reads.length} calls and the parts run from line ${lo} to ${hi} without a gap. One ${oneRead(lo, hi - lo + 1)} returns the same lines.`,
   };
 }
 
@@ -448,6 +454,9 @@ const REDIRECT_TAIL = /\s*(?:\d?>&\d+|\d?>>?|&>>?|&>)\s*(?:'[^']*'|"[^"]*"|\S*)$
 const FILTER_HEADS = /^(?:tail|head|grep|rg)\b/;
 const FAIL_SIGNAL = /fail [1-9]|FAIL|error TS|[1-9][0-9]* failed|Error:/;
 
+/** Whether a result's text shows a failure: all a detector reads of a command's output. */
+export const showsFailure = (result: string): boolean => FAIL_SIGNAL.test(result);
+
 interface CheckRun {
   /** Runner and target, with everything after the first top-level pipe or redirect dropped. */
   key: string;
@@ -504,7 +513,7 @@ export function recheckNudge(window: readonly WasteCall[]): WasteNudge | undefin
   const earlier = window[earlierIndex]!;
   const earlierRun = checkRun(earlier)!;
   if (!earlierRun.cut || earlierRun.filter === trigger.filter) return undefined;
-  if (earlier.failed || FAIL_SIGNAL.test(earlier.result)) return undefined;
+  if (earlier.failed || showsFailure(earlier.result)) return undefined;
   if (window.slice(earlierIndex + 1, window.length - 1).some(call => writtenPaths(call).length > 0)) return undefined;
   const runs = window.filter(call => checkRun(call)?.key === trigger.key).length;
   return {
@@ -514,12 +523,27 @@ export function recheckNudge(window: readonly WasteCall[]): WasteNudge | undefin
   };
 }
 
-const DETECT: Record<WasteDetector, (window: readonly WasteCall[]) => WasteNudge | undefined> = {
+const DETECT: Record<WasteDetector, (window: readonly WasteCall[], oneRead: OneRead) => WasteNudge | undefined> = {
   sleep: sleepNudge,
   paging: pagingNudge,
   search: searchNudge,
   recheck: recheckNudge,
 };
+
+/**
+ * The note for the last call of `window`: the first detector, in order, that is on, finds its pattern, and may fire.
+ * `mayFire` is asked only then, and a `true` takes the detector's place under the rate limit, so at most one note rides
+ * any single result.
+ */
+export function wasteNudge(window: readonly WasteCall[], config: WasteConfig, mayFire: (detector: WasteDetector) => boolean, oneRead: OneRead = PI_READ): WasteNudge | undefined {
+  if (!config.enabled) return undefined;
+  for (const detector of DETECTORS) {
+    if (!config[detector]) continue;
+    const nudge = DETECT[detector](window, oneRead);
+    if (nudge && mayFire(detector)) return nudge;
+  }
+  return undefined;
+}
 
 /**
  * Recent tool calls of one session, with the rate limit: one note per detector per `every` calls. A detector sees the
@@ -535,17 +559,12 @@ export class WasteTracker {
     this.calls.push(call);
     this.seen++;
     if (this.calls.length > WASTE_WINDOW) this.calls.splice(0, this.calls.length - WASTE_WINDOW);
-    if (!config.enabled) return undefined;
-    for (const detector of DETECTORS) {
-      if (!config[detector]) continue;
-      const nudge = DETECT[detector](this.calls);
-      if (!nudge) continue;
+    return wasteNudge(this.calls, config, detector => {
       const fired = this.lastFired.get(detector);
-      if (fired !== undefined && this.seen - fired < config.every) continue;
+      if (fired !== undefined && this.seen - fired < config.every) return false;
       this.lastFired.set(detector, this.seen);
-      return nudge;
-    }
-    return undefined;
+      return true;
+    });
   }
 
   reset(): void {
