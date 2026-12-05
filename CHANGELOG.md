@@ -6,6 +6,10 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 ## Unreleased
 
+<!-- Empty. Next release starts here. -->
+
+## 2.20.0
+
 ### Added
 
 - The call-waste notes run in Claude Code and Codex (issue #127). They need no new hooks: the `Bash`, `Write`, `Edit` and `apply_patch` calls the installed hooks already receive go into Pi's four detectors, with one window of the last 10 calls for each agent, kept across prompts as Pi keeps it across a session. A note is `additionalContext` for the model on the call that triggered it (under `PostToolUseFailure` for a run Claude reports as failed), at most one per detector per `waste.every` calls of that agent; the calls its rate limit covers are claimed as markers, so two hooks finishing together give one note. It is decided in code, needs no consent or key, and never holds a call. The paging note names Claude's `Read`, or on Codex a `sed -n` read, as the one read that returns the same lines. Each call is one record of its tool, whether it failed or its output showed a failure, and its redacted working directory and command clipped to 1,000 characters or the paths it wrote, never its output.
