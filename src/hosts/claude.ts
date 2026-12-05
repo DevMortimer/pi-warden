@@ -6,6 +6,7 @@ import { describeTarget, EDIT_CONTEXT_LINES, EDIT_TEXT_LIMIT, MAX_EDITS, project
 import type { EditView, RulesTarget } from "../rules.js";
 import { makeAttempt } from "../stuck.js";
 import type { Attempt } from "../stuck.js";
+import type { OneRead } from "../waste.js";
 import { checkRecord, doneActive, promptHook, sessionOf, stopHook } from "./done-check.js";
 import type { OwnerOutput } from "./done-check.js";
 import { feedback, globalConfig, RulesRun } from "./headless.js";
@@ -13,6 +14,8 @@ import type { HookOutput } from "./headless.js";
 import { digest, HostState } from "./state.js";
 import type { EvidenceRecord } from "./state.js";
 import { stuckActive, stuckNotice } from "./stuck-check.js";
+import { wasteActive, wasteNote } from "./waste-check.js";
+import type { HostCall } from "./waste-check.js";
 import { FILE_BYTES, object, readText } from "./io.js";
 
 /** Claude's hook result: context for the model after a call, or the owner-facing message the model never sees. */
@@ -103,6 +106,22 @@ function claudeAttempt(event: string, raw: Record<string, unknown>, input: Recor
   return makeAttempt(raw.tool_name === "Write" ? "write" : "edit", view, [{ type: "text", text: failed ? raw.error as string : "" }], failed);
 }
 
+/**
+ * A finished call as Pi's call-waste detectors read it: Bash is Pi's bash, and a Write or Edit is Pi's write or edit of
+ * its file, whether or not it succeeded, as in Pi.
+ */
+function claudeWasteCall(event: string, raw: Record<string, unknown>, input: Record<string, unknown>, cwd: string): HostCall | undefined {
+  const failed = event === "PostToolUseFailure";
+  if (raw.tool_name !== "Bash") return { tool: raw.tool_name === "Write" ? "write" : "edit", path: input.file_path as string, cwd, failed };
+  if (typeof input.command !== "string") return undefined;
+  const output = bashOutput(event, raw, input);
+  // A run in the background or interrupted has no result to read, so it cannot show that it passed.
+  return { tool: "bash", command: input.command, output: output ?? "", cwd, failed: failed || output === undefined };
+}
+
+/** Claude's `Read` takes the same 1-based `offset` and `limit` as Pi's `read`. */
+const claudeRead: OneRead = (offset, limit) => `\`Read\` with offset=${offset}, limit=${limit}`;
+
 export async function claudeHook(event: string, raw: unknown, signal: AbortSignal, deadline: number): Promise<ClaudeOutput> {
   if (!(CLAUDE_EVENTS as readonly string[]).includes(event) || !object(raw) || raw.hook_event_name !== event) return {};
   if (event === "UserPromptSubmit") return promptHook("claude", raw, signal, config => doneActive(config) || stuckActive(config));
@@ -118,46 +137,51 @@ export async function claudeHook(event: string, raw: unknown, signal: AbortSigna
   const rules = config.enabled && config.rules.enabled;
   const done = doneActive(config);
   const stuck = stuckActive(config);
-  if (!rules && !done && !stuck) return {};
+  const waste = wasteActive(config);
+  if (!rules && !done && !stuck && !waste) return {};
   const state = new HostState("claude", session, config.maxRequests, signal);
   await state.prepare();
   const agent = raw.agent_id as string | undefined;
   const identity = JSON.stringify([agent ?? null, toolId, raw.tool_name]);
   const attempt = stuck && event !== "PreToolUse" ? claudeAttempt(event, raw, input) : undefined;
+  // Read before the rules side resolves the file path in place.
+  const call = waste && event !== "PreToolUse" ? claudeWasteCall(event, raw, input, cwd) : undefined;
   // Both may wait for a judgment, so they share the hook's deadline instead of taking turns at it.
-  const [notice, output] = await Promise.all([
+  const [notice, notes, note] = await Promise.all([
     attempt ? stuckNotice(config, state, agent, identity, attempt, signal, deadline) : {},
     afterCall(event, raw, input, cwd, config, state, identity, signal),
+    call ? wasteNote(config, state, agent, identity, call, claudeRead) : undefined,
   ]);
-  return { ...output, ...notice };
+  // As in Pi, a waste note follows the result's other notes.
+  return { ...feedback(note ? [...notes, note] : notes, event === "PostToolUseFailure" ? event : "PostToolUse"), ...notice };
 }
 
-/** The rules judgment and the done-check's evidence for one call; the stuck-check runs beside it. */
-async function afterCall(event: string, raw: Record<string, unknown>, input: Record<string, unknown>, cwd: string, config: WardenConfig, state: HostState, identity: string, signal: AbortSignal): Promise<HookOutput> {
+/** The rules notes and the done-check's evidence for one call; the stuck-check and the waste check run beside it. */
+async function afterCall(event: string, raw: Record<string, unknown>, input: Record<string, unknown>, cwd: string, config: WardenConfig, state: HostState, identity: string, signal: AbortSignal): Promise<string[]> {
   const rules = config.enabled && config.rules.enabled;
   const done = doneActive(config);
   if (raw.tool_name === "Bash") {
     const record = done && event !== "PreToolUse" ? bashOutcome(event, raw, input, await realpath(cwd)) : undefined;
     if (record) state.recordEvidence(identity, record);
-    return {};
+    return [];
   }
   // A failed Write or Edit left the file as it was, so it is no change for the done-check.
-  if (event === "PostToolUseFailure") { await state.consume(identity); return {}; }
+  if (event === "PostToolUseFailure") { await state.consume(identity); return []; }
   const shownPath = input.file_path as string;
   const project = await realpath(cwd);
   const file = await realpath(shownPath);
-  if (!projectPath(file, project)) return {};
+  if (!projectPath(file, project)) return [];
   if (done && event === "PostToolUse") state.recordEvidence(identity, { outcome: "mutation" });
-  if (!rules) return {};
+  if (!rules) return [];
   input.file_path = file;
   const inputHash = digest(JSON.stringify([cwd, project, shownPath, file, input.old_string, input.new_string, input.replace_all ?? false]));
   if (event === "PreToolUse") {
     if (raw.tool_name === "Edit") await captureEdit(input, project, identity, inputHash, state, signal);
-    return {};
+    return [];
   }
-  if (!state.once("processed", identity)) return {};
+  if (!state.once("processed", identity)) return [];
   const target = raw.tool_name === "Write" ? describeTarget("write", { path: input.file_path, content: input.content }, project)
     : await consumeEdit(input, project, identity, inputHash, state, signal);
-  if (!target) return {};
-  return feedback(await new RulesRun(project, config, state, signal).notes(target));
+  if (!target) return [];
+  return new RulesRun(project, config, state, signal).notes(target);
 }

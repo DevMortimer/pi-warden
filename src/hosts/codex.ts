@@ -5,6 +5,7 @@ import { describeTarget, projectPath } from "../rules.js";
 import type { RulesTarget } from "../rules.js";
 import { makeAttempt } from "../stuck.js";
 import type { Attempt } from "../stuck.js";
+import type { OneRead } from "../waste.js";
 import { parsePatch } from "./apply-patch.js";
 import type { PatchHunk } from "./apply-patch.js";
 import { checkRecord, doneActive, promptHook, sessionOf, stopHook } from "./done-check.js";
@@ -13,6 +14,7 @@ import { changedLinesTarget, feedback, globalConfig, RulesRun } from "./headless
 import type { HookOutput } from "./headless.js";
 import { HostState } from "./state.js";
 import { stuckActive, stuckNotice } from "./stuck-check.js";
+import { wasteActive, wasteNote } from "./waste-check.js";
 import { object } from "./io.js";
 
 /** Codex's hook result: context for the model after a call, or the owner-facing message the model never sees. */
@@ -56,6 +58,13 @@ function patchAttempt(hunks: readonly PatchHunk[]): Attempt {
   return makeAttempt("edit", { path, edits }, [], false);
 }
 
+/** Every file a patch wrote, moved or deleted, so the call-waste detectors know a later read may see new lines. */
+const patchPaths = (hunks: readonly PatchHunk[]): string[] =>
+  hunks.flatMap(hunk => hunk.kind === "update" && hunk.movePath !== undefined ? [hunk.path, hunk.movePath] : [hunk.path]);
+
+/** Codex has no file-reading tool of its own; it reads a file's lines through the shell. */
+const codexRead: OneRead = (offset, limit) => `\`sed -n '${offset},${offset + limit - 1}p'\` of the file`;
+
 export async function codexHook(event: string, raw: unknown, signal: AbortSignal, deadline: number): Promise<CodexOutput> {
   if (!(CODEX_EVENTS as readonly string[]).includes(event) || !object(raw) || raw.hook_event_name !== event) return {};
   if (event === "UserPromptSubmit") return promptHook("codex", raw, signal, config => doneActive(config) || stuckActive(config));
@@ -71,7 +80,8 @@ export async function codexHook(event: string, raw: unknown, signal: AbortSignal
   const rules = config.enabled && config.rules.enabled && raw.tool_name === "apply_patch";
   const done = doneActive(config);
   const stuck = stuckActive(config);
-  if (!rules && !done && !stuck) return {};
+  const waste = wasteActive(config);
+  if (!rules && !done && !stuck && !waste) return {};
   const state = new HostState("codex", session, config.maxRequests, signal);
   await state.prepare();
   const agent = raw.agent_id as string | undefined;
@@ -81,24 +91,29 @@ export async function codexHook(event: string, raw: unknown, signal: AbortSignal
     // Codex sends a finished command's output and no exit status, so only the output can make the run a check.
     const record = checkRecord({ command }, undefined, raw.tool_response, cwd);
     if (done && record) state.recordEvidence(identity, record);
-    if (!stuck) return {};
     // A check's own output shows whether it failed; any other run's outcome is unknown, not a success.
-    const attempt = makeAttempt("bash", { command }, [{ type: "text", text: raw.tool_response }], record ? record.outcome === "check-fail" : undefined);
-    return stuckNotice(config, state, agent, identity, attempt, signal, deadline);
+    const failed = record ? record.outcome === "check-fail" : undefined;
+    const [notice, note] = await Promise.all([
+      stuck ? stuckNotice(config, state, agent, identity, makeAttempt("bash", { command }, [{ type: "text", text: raw.tool_response }], failed), signal, deadline) : {},
+      waste ? wasteNote(config, state, agent, identity, { tool: "bash", command, output: raw.tool_response, cwd, failed: failed === true }, codexRead) : undefined,
+    ]);
+    return { ...feedback(note ? [note] : []), ...notice };
   }
   const hunks = parsePatch(command);
   if (done && hunks.some(hunk => changesProject(hunk, cwd))) state.recordEvidence(identity, { outcome: "mutation" });
   // Both may wait for a judgment, so they share the hook's deadline instead of taking turns at it.
-  const [notice, output] = await Promise.all([
+  const [notice, notes, note] = await Promise.all([
     stuck ? stuckNotice(config, state, agent, identity, patchAttempt(hunks), signal, deadline) : {},
-    rules ? patchRules(hunks, cwd, config, state, identity, signal) : {},
+    rules ? patchRules(hunks, cwd, config, state, identity, signal) : [],
+    waste ? wasteNote(config, state, agent, identity, { tool: "apply_patch", paths: patchPaths(hunks), cwd, failed: false }, codexRead) : undefined,
   ]);
-  return { ...output, ...notice };
+  // As in Pi, a waste note follows the result's other notes.
+  return { ...feedback(note ? [...notes, note] : notes), ...notice };
 }
 
-/** The rules judgment of the files one patch wrote; the stuck-check runs beside it. */
-async function patchRules(hunks: readonly PatchHunk[], cwd: string, config: WardenConfig, state: HostState, identity: string, signal: AbortSignal): Promise<HookOutput> {
-  if (!state.once("processed", identity)) return {};
+/** The rules notes for the files one patch wrote; the stuck-check and the waste check run beside it. */
+async function patchRules(hunks: readonly PatchHunk[], cwd: string, config: WardenConfig, state: HostState, identity: string, signal: AbortSignal): Promise<string[]> {
+  if (!state.once("processed", identity)) return [];
   const project = await realpath(cwd);
   const targets: RulesTarget[] = [];
   for (const hunk of hunks) {
@@ -109,5 +124,5 @@ async function patchRules(hunks: readonly PatchHunk[], cwd: string, config: Ward
   const notes = (await Promise.all(targets.slice(0, MAX_PATCH_FILES).map(target => run.notes(target)))).flat();
   const skipped = targets.length - MAX_PATCH_FILES;
   if (skipped > 0) notes.push(`pi-warden: ${skipped} more ${skipped === 1 ? "file" : "files"} in this patch ${skipped === 1 ? "was" : "were"} not judged against the rules; one patch is judged for its first ${MAX_PATCH_FILES} files.`);
-  return feedback(notes);
+  return notes;
 }

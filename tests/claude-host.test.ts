@@ -1269,3 +1269,169 @@ test("a Write keeps its rules feedback and its stuck notice when both arrive in 
     assert.deepEqual(await stuckRequests(env), [], "a successful repeat is decided in code");
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
+
+/** One Bash result through the real CLI, and the model context it returned, under the event Claude reads it for. */
+async function wasteRun(fx: Awaited<ReturnType<typeof fixture>>, env: NodeJS.ProcessEnv, command: string, id: string, result: Parameters<typeof bashPayload>[3], agent?: string): Promise<{ hookEventName: string; additionalContext: string } | undefined> {
+  const run = await cli(fx, ["hook", "claude", result.error !== undefined ? "PostToolUseFailure" : "PostToolUse"], withAgent(bashPayload(fx, command, id, result), agent), env);
+  assert.equal(run.code, 0, run.stderr);
+  const output = JSON.parse(run.stdout || "{}");
+  assert.equal(output.decision, undefined, "a waste note never blocks");
+  return output.hookSpecificOutput;
+}
+
+const poll = (status: string) => ({ stdout: `checks: ${status}` });
+const POLL = "sleep 30 && gh pr checks 12";
+const POLL_NOTE = /^pi-warden: You have waited 2 times in the last 3 calls\. Wait once instead: one sleep long enough, or a blocking command such as `gh pr checks --watch`\.$/;
+
+/** Every call the waste notes stored for a session, wherever the code keeps them. */
+async function storedCalls(fx: Awaited<ReturnType<typeof fixture>>): Promise<string[]> {
+  const root = join(fx.agent, "pi-warden", "state", "claude", createHash("sha256").update("session-1").digest("hex"), "calls");
+  const agents = await readdir(root).catch(() => []);
+  return (await Promise.all(agents.map(async agent => (await readdir(join(root, agent))).map(name => join(root, agent, name))))).flat();
+}
+
+test("a second sleep poll gets the call-waste note as model context, once per waste.every calls, with no request", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx, { waste: { every: 4 } });
+    await prompt(fx, env, "Wait for CI");
+    assert.equal(await wasteRun(fx, env, POLL, "bash-1", poll("pending")), undefined, "one poll is waiting, not polling");
+    assert.equal(await wasteRun(fx, env, "git status --short", "bash-2", { stdout: "" }), undefined);
+    const second = await wasteRun(fx, env, POLL, "bash-3", poll("running"));
+    assert.equal(second?.hookEventName, "PostToolUse");
+    assert.match(second?.additionalContext ?? "", POLL_NOTE);
+    assert.equal(await wasteRun(fx, env, POLL, "bash-3", poll("running")), undefined, "a replayed result is one call and gets no second note");
+    for (const n of [4, 5, 6]) assert.equal(await wasteRun(fx, env, POLL, `bash-${n}`, poll(`running ${n}`)), undefined, `call ${n} is inside waste.every of the note`);
+    assert.match((await wasteRun(fx, env, POLL, "bash-7", poll("done")))?.additionalContext ?? "", /^pi-warden: You have waited 6 times in the last 7 calls\./, "the detector may fire again waste.every calls later");
+    assert.equal(await readFile(env.CLAUDE_TEST_CAPTURE!, "utf8").catch(() => ""), "", "the notes are decided in code");
+    assert.equal((await storedCalls(fx)).length, 7);
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+test("a filtered check re-run is reported on Claude's failure event, never after a failure or a Write", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx);
+    const passing = { stdout: "ℹ tests 3\nℹ pass 3\nℹ fail 0\n" };
+    assert.equal(await wasteRun(fx, env, "npm test 2>&1 | tail -5", "bash-1", passing), undefined);
+    // grep finds nothing and exits 1, so Claude reports the run as a failure; the note still reaches the model.
+    const rerun = await wasteRun(fx, env, "npm test 2>&1 | grep -n 'not ok'", "bash-2", { error: "Exit code 1\n" });
+    assert.equal(rerun?.hookEventName, "PostToolUseFailure");
+    assert.match(rerun?.additionalContext ?? "", /^pi-warden: You ran npm test 2 times and filtered the output each time\. Run it once without a pipe;/);
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+
+  const failing = await fixture();
+  try {
+    const env = await judgeProject(failing);
+    await wasteRun(failing, env, "npm test 2>&1 | tail -5", "bash-1", { stdout: "not ok 1 - parses dates\nℹ fail 1\n" });
+    assert.equal(await wasteRun(failing, env, "npm test 2>&1 | grep -n 'not ok'", "bash-2", { stdout: "1:not ok 1 - parses dates" }), undefined, "a run that showed a failure is a failure to chase");
+    await wasteRun(failing, env, "npx tsc --noEmit | head -20", "bash-3", { stdout: "" });
+    const file = join(failing.project, "a.ts");
+    await writeFile(file, "export const a = 1;\n");
+    const write = await cli(failing, ["hook", "claude", "PostToolUse"], payload(failing, "Write", { file_path: file, content: "export const a = 1;\n" }, "write-1"), env);
+    assert.equal(JSON.parse(write.stdout || "{}").hookSpecificOutput, undefined, "the Write has no note of its own");
+    assert.equal(await wasteRun(failing, env, "npx tsc --noEmit | tail -20", "bash-4", { stdout: "" }), undefined, "a Write between the runs may have changed the result");
+    assert.match((await wasteRun(failing, env, "npx tsc --noEmit | grep -c error", "bash-5", { stdout: "0" }))?.additionalContext ?? "", /^pi-warden: You ran npx tsc --noEmit 3 times and filtered the output each time\./, "with nothing written since the last run, the re-run is reported");
+  } finally { await rm(failing.root, { recursive: true, force: true }); }
+});
+
+test("three adjacent sed reads of one file get the paging note, and an Edit of that file between them voids it", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx, { rules: { enabled: false } });
+    const page = (range: string, id: string) => wasteRun(fx, env, `sed -n '${range}p' src/a.ts`, id, { stdout: "line\n".repeat(40) });
+    assert.equal(await page("1,40", "bash-1"), undefined);
+    assert.equal(await page("41,80", "bash-2"), undefined);
+    assert.match((await page("81,120", "bash-3"))?.additionalContext ?? "", /^pi-warden: You read src\/a\.ts in 3 calls and the parts run from line 1 to 120 without a gap\. One `Read` with offset=1, limit=120 returns the same lines\.$/);
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+
+  const edited = await fixture();
+  try {
+    const env = await judgeProject(edited, { rules: { enabled: false } });
+    const page = (range: string, id: string) => wasteRun(edited, env, `sed -n '${range}p' src/a.ts`, id, { stdout: "line\n".repeat(40) });
+    await page("1,40", "bash-1");
+    await page("41,80", "bash-2");
+    const file = join(edited.project, "src", "a.ts");
+    await mkdir(join(edited.project, "src"));
+    await writeFile(file, "export const b = 2;\n");
+    const edit = await cli(edited, ["hook", "claude", "PostToolUse"], payload(edited, "Edit", { file_path: file, old_string: "a", new_string: "b" }, "edit-1"), env);
+    assert.equal(edit.code, 0, edit.stderr);
+    assert.equal(await page("81,120", "bash-3"), undefined, "the Edit's absolute path is the file the relative reads named");
+  } finally { await rm(edited.root, { recursive: true, force: true }); }
+});
+
+test("each agent has its own waste window, and an agent's window spans prompts as in Pi", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx);
+    await prompt(fx, env, "Wait for CI");
+    assert.equal(await wasteRun(fx, env, POLL, "bash-1", poll("pending"), "agent-a"), undefined);
+    assert.equal(await wasteRun(fx, env, POLL, "bash-2", poll("pending"), "agent-b"), undefined, "agent-b's first poll");
+    assert.equal(await wasteRun(fx, env, POLL, "bash-3", poll("pending")), undefined, "the main agent's first poll");
+    await prompt(fx, env, "Keep waiting");
+    assert.match((await wasteRun(fx, env, POLL, "bash-4", poll("done")))?.additionalContext ?? "", /^pi-warden: You have waited 2 times in the last 2 calls\./, "a new prompt keeps the window");
+    assert.match((await wasteRun(fx, env, POLL, "bash-5", poll("done"), "agent-a"))?.additionalContext ?? "", /^pi-warden: You have waited 2 times in the last 2 calls\./, "agent-a's second poll");
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+test("the waste notes need no consent, keep no output, and record nothing when off", async () => {
+  const fx = await fixture();
+  try {
+    const env: NodeJS.ProcessEnv = { ...await judgeProject(fx), PI_WARDEN_ENABLED: "" };
+    const secretPoll = "sleep 5 && curl -s -H 'Authorization: Bearer sk-fixture1234567890SECRET' http://127.0.0.1:4000/state";
+    await wasteRun(fx, env, secretPoll, "bash-1", { stdout: "OUTPUT_ONLY_TEXT sk-fixture1234567890SECRET" });
+    const note = await wasteRun(fx, env, secretPoll, "bash-2", { stdout: "OUTPUT_ONLY_TEXT" });
+    assert.match(note?.additionalContext ?? "", /^pi-warden: You have waited 2 times in the last 2 calls\./, "decided in code, with no consent or key");
+    const stored = await storedCalls(fx);
+    assert.equal(stored.length, 2);
+    for (const path of stored) {
+      const text = await readFile(path, "utf8");
+      assert.doesNotMatch(text, /sk-fixture1234567890SECRET|OUTPUT_ONLY_TEXT/, path);
+      assert.match(text, /sleep 5 && curl/);
+    }
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+
+  for (const waste of [{ enabled: false }, { sleep: false, paging: false, search: false, recheck: false }]) {
+    const off = await fixture();
+    try {
+      const env = await judgeProject(off, { waste });
+      for (const n of [1, 2, 3]) assert.equal(await wasteRun(off, env, POLL, `bash-${n}`, poll("pending")), undefined, JSON.stringify(waste));
+      assert.deepEqual(await storedCalls(off), [], JSON.stringify(waste));
+    } finally { await rm(off.root, { recursive: true, force: true }); }
+  }
+});
+
+test("a waste check that throws keeps the rules feedback, the stuck notice and the done-check evidence", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx);
+    await prompt(fx, env, "Add the value module");
+    const directory = join(fx.agent, "pi-warden", "state", "claude", createHash("sha256").update("session-1").digest("hex"));
+    // The waste check makes its directory under this path and throws; nothing else reads it.
+    await writeFile(join(directory, "calls"), "");
+    const file = join(fx.project, "a.ts");
+    await writeFile(file, "BAD");
+    const write = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }, "write-1"), env);
+    assert.equal(write.code, 0, write.stderr);
+    assert.match(JSON.parse(write.stdout || "{}").hookSpecificOutput?.additionalContext ?? "", /No BAD marker/);
+    assert.ok((await readdir(directory)).some(name => name.startsWith("evidence-")), "the done-check keeps the evidence of the same call");
+    const error = "Exit code 1\nnot ok 1 - parses dates\n";
+    assert.equal(await bashRun(fx, env, "npm test", "bash-1", { error }), undefined);
+    assert.match(await bashRun(fx, env, "npm test", "bash-2", { error }) ?? "", /^pi-warden: you already ran `npm test`/, "the stuck-check of the same call still tells the owner");
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+test("two hooks finishing the same poll pattern at once give one note between them", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx);
+    await wasteRun(fx, env, POLL, "bash-1", poll("pending"));
+    const ready = join(fx.root, "ready");
+    await mkdir(ready);
+    const racing = { ...env, CLAUDE_TEST_READY_BARRIER: ready };
+    const results = await Promise.all([2, 3].map(n => cli(fx, ["hook", "claude", "PostToolUse"], bashPayload(fx, POLL, `race-${n}`, poll(`running ${n}`)), racing)));
+    assert.ok(results.every(result => result.code === 0), results.map(result => result.stderr).join("\n"));
+    assert.equal(results.filter(result => JSON.parse(result.stdout || "{}").hookSpecificOutput?.additionalContext).length, 1, "one detector, one note inside waste.every");
+    assert.equal((await storedCalls(fx)).length, 3);
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
