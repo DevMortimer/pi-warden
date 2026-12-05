@@ -65,7 +65,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/prune-dist.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --import ./tests/setup-env.ts --test tests/*.test.ts",
+    "test": "node scripts/run-tests.mjs",
     "test:bun": "bun test tests/sqlite-adapter.test.ts tests/learning.test.ts tests/backend.test.ts",
     "test:live": "node --env-file-if-exists=.env scripts/live-smoke.mjs",
     "dev:pi": "node scripts/dev-pi.mjs",
