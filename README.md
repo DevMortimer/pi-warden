@@ -34,7 +34,7 @@ When you want the optional semantic judge on top:
 /warden status     what is guarded, what is on, and what this session spent
 ```
 
-Needs Pi 0.85.1 or newer and Node 22.19 or newer. Also runs on oh-my-pi.
+Needs Pi 0.85.1 or newer and Node 22.19 or newer. Also runs on oh-my-pi; omp 19 and newer load the separate `extensions/omp.js` entry, which uses omp's own TUI library. On omp the trace and config panels open as focused overlays: Esc or q closes them.
 
 `/warden enable` shows exactly what will be sent before anything leaves your machine, and the choice stays until `/warden disable`. Headless runs take consent from the environment instead: `PI_WARDEN_ENABLED=1` and `TYPESAFE_API_KEY`.
 
