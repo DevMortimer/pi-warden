@@ -1810,6 +1810,32 @@ test("plan: a text-less npm ci after an earlier plan and an earlier tool call ge
   assert.ok(!("intent_mismatch" in requests.at(-1)!.questions));
 });
 
+test("status details return to their parent; status full starts at the section list", async t => {
+  const original = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+  t.after(() => {
+    if (original) Object.defineProperty(process.stdin, "isTTY", original);
+    else Reflect.deleteProperty(process.stdin, "isTTY");
+  });
+  const menus: string[][] = [];
+  const steps: (number | undefined)[] = [0, undefined, 1, 0, 2, 1, 0, 5, undefined];
+  const ctx = context({ ui: { ...ui, select: async (_title: string, options: string[]) => {
+    menus.push(options);
+    assert.ok(steps.length, "unexpected extra menu");
+    const choice = steps.shift();
+    return choice === undefined ? undefined : options[choice];
+  } } });
+  const before = notices.length;
+  await runCommand("status", ctx);
+  assert.deepEqual(menus.map(options => options[0]), [menus[0]![0], "Back", menus[0]![0], "Back", menus[0]![0], "Protection", "Back", "Protection", menus[0]![0]]);
+  assert.deepEqual(menus[5], ["Protection", "Session activity", "Thresholds and context", "Holds and rules", "Diagnostics", "Back"]);
+  assert.equal(notices.length, before);
+  steps.push(undefined, undefined);
+  await runCommand("status full", ctx);
+  assert.deepEqual(menus.slice(-2), [menus[5], menus[0]]);
+  assert.equal(notices.length, before);
+});
+
 test("hold feedback offline: approval, re-plan, and a stop reply label the calls, the trace, the status line, and the session log", async () => {
   prompt = "fix the bug";
   assert.equal((await toolCall("bash", { command: "git push --force origin main" }))?.block, true);
