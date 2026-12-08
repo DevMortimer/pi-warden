@@ -81,7 +81,7 @@ test("config panel: bracketed paste edits text without control characters", () =
   for (let digit = 0; digit < String(defaultConfig().timeoutMs).length; digit++) panel.handleInput("\x7f");
   panel.handleInput("\x1b[200~7\t5\n0\x000\x7f\x1b[201~");
   panel.handleInput("\r");
-  assert.match(panel.render(160).join("\n"), /> timeoutMs 7500 \*/);
+  assert.match(panel.render(160).join("\n"), /> timeoutMs +7500 \*/);
 });
 
 test("config panel: unchanged setViewport preserves mouse-wheel scroll past cursor until resized", () => {
