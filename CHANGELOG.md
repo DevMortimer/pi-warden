@@ -6,6 +6,10 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 ## Unreleased
 
+<!-- Empty. Next release starts here. -->
+
+## 2.20.2
+
 ### Fixed
 
 - pi-warden loads on oh-my-pi 19 again. omp 19 refuses any extension that imports `@earendil-works/pi-tui`, so the package now ships a second entry, `extensions/omp.js`, listed under `omp.extensions` in `package.json`. It draws the status widget, trace panel, and config panel with `@oh-my-pi/pi-tui` and asks for a TypeSafe key through `pi-typesafe/login`. The Pi entry is unchanged. (#235)
