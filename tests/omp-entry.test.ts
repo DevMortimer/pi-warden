@@ -102,7 +102,7 @@ canvas.props.onKey({ id: "0", text: "0", kind: "release", raw: "\\x1b[48;1:3u" }
 canvas.props.onKey({ id: "0", text: "0", kind: "press", raw: "\\x1b[48u" });
 canvas.props.onKey({ id: "enter", kind: "press", raw: "\\x1b[13u" });
 const rowsEdited = canvas.props.paint(160).join("\\n");
-if (!/> timeoutMs 900 \\*/.test(rowsEdited)) throw new Error("Kitty printable keys not applied: " + rowsEdited);
+if (!/> timeoutMs +900 \\*/.test(rowsEdited) || !rowsEdited.includes("1 unsaved")) throw new Error("Edited timeout not shown as staged: " + rowsEdited);
 canvas.props.onKey({ id: "q", text: "q", kind: "press", raw: "\\x1b[113u" });
 if (!closed) throw new Error("Kitty 'q' did not close overlay");
 console.log("OMP_ENTRY_OK");
