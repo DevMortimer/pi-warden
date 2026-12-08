@@ -29,11 +29,11 @@ function panelUi(ui) {
         onCleanup(() => panel.dispose?.());
         return jsx("canvas", {
           paint: width => { revision(); panel.setViewport(host.size().rows - 4); return panel.render(width); },
-          onKey: event => { if (event.kind !== "release") { panel.handleInput(event.raw); redraw(); } return true; },
+          onKey: event => { if (event.kind !== "release") { panel.handleInput(event.text || event.raw); redraw(); } return true; },
           onPaste: event => { panel.handleInput(`\x1b[200~${event.text}\x1b[201~`); redraw(); return true; },
           onMouse: event => {
             const wheel = event.button === "wheel-up" ? -1 : event.button === "wheel-down" ? 1 : 0;
-            const result = panel.handleMouse({ type: wheel ? "wheel" : event.action, button: event.button, wheelDelta: wheel });
+            const result = panel.handleMouse({ type: wheel ? "wheel" : event.action, button: wheel ? "none" : event.button, wheelDelta: wheel });
             if (result?.render) redraw();
             return result?.handled ?? false;
           },

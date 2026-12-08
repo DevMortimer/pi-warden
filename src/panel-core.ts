@@ -371,7 +371,13 @@ class ConfigPanel implements Component {
     return visible.map(line => border + line);
   }
 
-  setViewport(rows: number): void { this.viewport = Math.max(5, rows); this.keepCursorVisible = true; }
+  setViewport(rows: number): void {
+    const next = Math.max(5, rows);
+    if (next !== this.viewport) {
+      this.viewport = next;
+      this.keepCursorVisible = true;
+    }
+  }
 
   handleInput(data: string): void {
     const { entries, draft } = this;

@@ -83,3 +83,36 @@ test("config panel: bracketed paste edits text without control characters", () =
   panel.handleInput("\r");
   assert.match(panel.render(160).join("\n"), /> timeoutMs 7500 \*/);
 });
+
+test("config panel: unchanged setViewport preserves mouse-wheel scroll past cursor until resized", () => {
+  const panel = new ConfigPanel(defaultConfig(), theme, { close() {}, unfocus() {} }, () => {}, undefined, {});
+  assert.ok(panel.handleMouse);
+  panel.setViewport(16);
+  const initial = panel.render(80).join("\n");
+  assert.match(initial, /more below/);
+  assert.doesNotMatch(initial, /above/);
+
+  for (let tick = 0; tick < 6; tick++) {
+    panel.handleMouse({
+      type: "wheel",
+      button: "none",
+      wheelDelta: 1,
+      x: 0,
+      y: 0,
+      screenX: 0,
+      screenY: 0,
+      width: 80,
+      height: 16,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+  }
+  panel.setViewport(16);
+  const scrolled = panel.render(80).join("\n");
+  assert.match(scrolled, /· 18 above/);
+
+  panel.setViewport(14);
+  const resized = panel.render(80).join("\n");
+  assert.doesNotMatch(resized, /above/);
+});
