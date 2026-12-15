@@ -15,6 +15,7 @@ import { defaultConfig, loadConfig, loosenRecordPath } from "../src/config.js";
 import { doneNoteLine, DONE_NOTE_TYPE, type DoneNote } from "../src/done.js";
 import { policyMatches, CONSCIENCE_BETA_POLICY } from "../src/load.js";
 import { _testFlushWrites, _testSetIndexRunning, askedBeforeReply, assistantPlan } from "../src/extension.js";
+import { WARDEN_S1_HINT, wardenS1HintStatePath } from "../src/extension-core.js";
 import { _testSetTraceWriter } from "../src/trace-file.js";
 import { SHELL_RULES_CHECKS } from "../src/turn-rules.js";
 import { indexPath, readIndex } from "../src/index-cmd.js";
@@ -1808,6 +1809,257 @@ test("plan: a text-less npm ci after an earlier plan and an earlier tool call ge
   assert.equal(await toolCall("bash", install.arguments, branch), undefined);
   assert.ok(!("plan" in requests.at(-1)!.state));
   assert.ok(!("intent_mismatch" in requests.at(-1)!.questions));
+});
+
+test("status: plain /warden status always emits scrollback text even when ui.select is present", async () => {
+  let selectCalls = 0;
+  const ctx = context({
+    ui: {
+      ...ui,
+      select: async () => { selectCalls++; return undefined; },
+    },
+  });
+  await runCommand("status", ctx);
+  assert.equal(selectCalls, 0, "plain /warden status must never open ui.select");
+  const text = notices.at(-1)?.text ?? "";
+  assert.match(text, /^pi-warden: guarding /);
+  assert.match(text, /Build: pi-warden /);
+  assert.match(text, /Session: /);
+  assert.match(text, /Thresholds: /);
+  assert.match(text, /Lifetime here: /);
+  assert.match(text, /Trace: /);
+});
+
+test("status completions offer status menu and status full", async () => {
+  const fromStatus = (await command.getArgumentCompletions!("status")) as Array<{ value: string; description?: string }> | null;
+  assert.ok(fromStatus);
+  assert.ok(fromStatus.some(item => item.value === "status"));
+  assert.ok(fromStatus.some(item => item.value === "status menu" && Boolean(item.description)));
+  assert.ok(fromStatus.some(item => item.value === "status full" && Boolean(item.description)));
+  const fromSpace = (await command.getArgumentCompletions!("status ")) as Array<{ value: string }> | null;
+  assert.deepEqual(fromSpace?.map(item => item.value), ["status menu", "status full"]);
+});
+
+test("status menu drills down with Back at the bottom, preserves warnings/errors/lifetime, and exits cleanly", async () => {
+  await writeConfig(JSON.stringify({
+    typesafe: true,
+    notices: true,
+    rules: { enabled: false },
+    action: { commandRules: [{ id: "bad-sev", pattern: "echo hi", severity: "bogus" }] },
+  }));
+  failStatus = 500;
+  await toolCall("bash", { command: "rm -rf /var/tmp/not-allowed" });
+  failStatus = undefined;
+
+  const calls: Array<{ title: string; options: string[]; opts: unknown }> = [];
+  const steps: (number | undefined)[] = [
+    0, // Protection overview
+    0, // Back -> Warden status
+    1, // Session overview
+    0, // Back -> Warden status
+    2, // Full diagnostic report
+    1, // Session activity
+    0, // first row detail (proves Back is NOT at index 0)
+    0, // Back -> Session activity rows
+    9, // Back (last item) -> Full diagnostic report
+    5, // Back -> Warden status
+    2, // Full diagnostic report again
+    undefined, // Esc at section list exits cleanly
+  ];
+  const ctx = context({
+    ui: {
+      ...ui,
+      select: async (title: string, options: string[], opts?: unknown) => {
+        calls.push({ title, options, opts });
+        assert.ok(steps.length, `unexpected extra menu: ${title}`);
+        const choice = steps.shift();
+        return choice === undefined ? undefined : options[choice];
+      },
+    },
+  });
+  const before = notices.length;
+  await runCommand("status menu", ctx);
+  assert.equal(steps.length, 0);
+  assert.equal(notices.length, before, "interactive status menu writes no scrollback toast");
+  assert.equal(calls[0]!.title, "Warden status");
+  assert.equal(calls[0]!.options.length, 3);
+  assert.equal(calls[0]!.options[2], "Full diagnostic report");
+  assert.match(calls[1]!.title, /Guarding: /);
+  assert.match(calls[1]!.title, /Config warnings: .*bad-sev/);
+  assert.deepEqual(calls[1]!.options, ["Back"]);
+  assert.match(calls[3]!.title, /TypeSafe error/);
+  assert.match(calls[3]!.title, /Holds: /);
+  assert.match(calls[3]!.title, /Lifetime here: /);
+  assert.deepEqual(calls[3]!.options, ["Back"]);
+  assert.deepEqual(calls[5]!.options, ["Protection", "Session activity", "Thresholds and context", "Holds and rules", "Diagnostics", "Back"]);
+  const sessionRows = calls[6]!.options;
+  assert.equal(sessionRows[0]?.startsWith("Session: "), true, "first section row is data, not Back");
+  assert.equal(sessionRows.at(-1), "Back", "Back sits at the bottom of section rows");
+  assert.match(calls[7]!.title, /^Session activity\n\nSession: /);
+  assert.deepEqual(calls[7]!.options, ["Back"]);
+  assert.equal(calls[10]!.title, "Warden status");
+  assert.equal(calls[11]!.title, "Full diagnostic report");
+  assert.equal(calls.length, 12, "Esc at Full diagnostic report exits instead of bouncing back");
+  assert.ok(calls.every(call => call.opts === undefined), "opts is undefined when ctx.signal is absent");
+});
+
+test("status full opens the section picker directly and exits on a single Esc", async () => {
+  const calls: Array<{ title: string; options: string[] }> = [];
+  const steps: (number | undefined)[] = [undefined];
+  const ctx = context({
+    ui: {
+      ...ui,
+      select: async (title: string, options: string[]) => {
+        calls.push({ title, options });
+        const choice = steps.shift();
+        return choice === undefined ? undefined : options[choice];
+      },
+    },
+  });
+  const before = notices.length;
+  await runCommand("status full", ctx);
+  assert.equal(notices.length, before);
+  assert.equal(calls.length, 1, "single Esc exits /warden status full immediately");
+  assert.equal(calls[0]!.title, "Full diagnostic report");
+  assert.deepEqual(calls[0]!.options, ["Protection", "Session activity", "Thresholds and context", "Holds and rules", "Diagnostics"]);
+
+  calls.length = 0;
+  steps.push(4, 0, 0, undefined, undefined);
+  await runCommand("status full", ctx);
+  assert.equal(calls[1]!.title, "Diagnostics");
+  assert.equal(calls[1]!.options.at(-1), "Back");
+  assert.match(calls[2]!.title, /^Diagnostics\n\nBuild: pi-warden .+\n/);
+  assert.equal(calls.length, 5);
+});
+
+test("status menu and status full fall back to plain text when ui.select is absent", async () => {
+  await grantConsent();
+  for (const args of ["status menu", "status full"]) {
+    const beforeHeadless = (await shownNotices()).length;
+    await runCommand(args, context({ hasUI: false }));
+    const afterHeadless = await shownNotices();
+    assert.equal(afterHeadless.length, beforeHeadless + 1);
+    assert.match(afterHeadless.at(-1)!.message.content, /^pi-warden: guarding .*Build: pi-warden /);
+
+    const beforeNoSelect = notices.length;
+    await runCommand(args, context({ ui }));
+    assert.equal(notices.length, beforeNoSelect + 1);
+    assert.match(notices.at(-1)!.text, /^pi-warden: guarding .*Build: pi-warden /);
+  }
+});
+
+test("status menu forwards ctx.signal, stops immediately on abort, and tolerates stale ctx after await", async () => {
+  const controller = new AbortController();
+  const seenSignals: Array<AbortSignal | undefined> = [];
+  let abortCalls = 0;
+  await runCommand("status menu", context({
+    signal: controller.signal,
+    ui: {
+      ...ui,
+      select: async (_title: string, options: string[], opts?: { signal?: AbortSignal }) => {
+        seenSignals.push(opts?.signal);
+        abortCalls++;
+        if (abortCalls === 1) return options[0];
+        controller.abort();
+        return undefined;
+      },
+    },
+  }));
+  assert.equal(abortCalls, 2, "abort inside a sub-view exits without re-opening Warden status");
+  assert.deepEqual(seenSignals, [controller.signal, controller.signal]);
+
+  let stale = false;
+  let staleCalls = 0;
+  const beforeNotices = notices.length;
+  const staleCtx = {
+    get hasUI() {
+      if (stale) throw new Error("extension ctx is stale");
+      return true;
+    },
+    get ui() {
+      if (stale) throw new Error("extension ctx is stale");
+      return {
+        ...ui,
+        select: async (_title: string, options: string[]) => {
+          staleCalls++;
+          stale = true;
+          // Return a live option so only the post-await liveUi(ctx) guard stops the next selector.
+          return options[2];
+        },
+      };
+    },
+    get cwd() {
+      if (stale) throw new Error("extension ctx is stale");
+      return temporary;
+    },
+    isProjectTrusted() {
+      if (stale) throw new Error("extension ctx is stale");
+      return true;
+    },
+    get sessionManager() {
+      if (stale) throw new Error("extension ctx is stale");
+      return sessionManager;
+    },
+    signal: undefined,
+    isIdle: () => true,
+    waitForIdle: async () => {},
+    getContextUsage: () => ({ tokens: 5000, contextWindow: 200000, percent: 2.5 }),
+  };
+  await runCommand("status menu", staleCtx as unknown as ReturnType<typeof context>);
+  assert.equal(staleCalls, 1, "stale ctx after await stops navigation immediately");
+  assert.equal(notices.length, beforeNotices, "stale ctx exits quietly without reporting an error");
+});
+
+test("status menu and status full consume WARDEN_S1_HINT lazily on Diagnostics and cache it within the invocation", async () => {
+  const hintPath = wardenS1HintStatePath({ agentDir: join(temporary, "agent"), configDirName: ".pi" });
+  await rm(hintPath, { force: true });
+
+  const drive = async (args: string, choices: Array<string | undefined>) => {
+    const seen: Array<{ title: string; options: string[] }> = [];
+    const queue = [...choices];
+    await runCommand(args, context({
+      ui: {
+        ...ui,
+        select: async (title: string, options: string[]) => {
+          seen.push({ title, options });
+          return queue.shift();
+        },
+      },
+    }));
+    assert.equal(queue.length, 0);
+    return seen;
+  };
+
+  await drive("status menu", [
+    "Protection · on · steer",
+    "Back",
+    "Full diagnostic report",
+    "Holds and rules",
+    "Back",
+    undefined,
+  ]);
+  assert.equal(existsSync(hintPath), false, "status menu without opening Diagnostics must not consume WARDEN_S1_HINT");
+
+  await drive("status full", [undefined]);
+  assert.equal(existsSync(hintPath), false, "status full exited before Diagnostics must not consume WARDEN_S1_HINT");
+
+  const firstOpen = await drive("status full", [
+    "Diagnostics",
+    "Back",
+    "Diagnostics",
+    "Back",
+    undefined,
+  ]);
+  assert.equal(existsSync(hintPath), true, "opening Diagnostics persists warden-s1-hint.json");
+  const diagViews = firstOpen.filter(entry => entry.title === "Diagnostics");
+  assert.equal(diagViews.length, 2);
+  assert.ok(diagViews[0]!.options.includes(WARDEN_S1_HINT), "first Diagnostics open displays WARDEN_S1_HINT");
+  assert.ok(diagViews[1]!.options.includes(WARDEN_S1_HINT), "re-opening Diagnostics in the same command still shows cached WARDEN_S1_HINT");
+
+  const nextOpen = await drive("status full", ["Diagnostics", "Back", undefined]);
+  const nextDiag = nextOpen.find(entry => entry.title === "Diagnostics");
+  assert.ok(nextDiag);
+  assert.equal(nextDiag.options.includes(WARDEN_S1_HINT), false, "later status full invocation omits already-consumed WARDEN_S1_HINT");
 });
 
 test("hold feedback offline: approval, re-plan, and a stop reply label the calls, the trace, the status line, and the session log", async () => {

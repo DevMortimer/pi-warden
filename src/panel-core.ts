@@ -295,12 +295,12 @@ class ConfigPanel implements Component {
     const editingKeys = draft?.type === "select" ? "←→ choose · enter save · esc cancel"
       : draft ? "enter stage · esc cancel · s saves after editing"
       : "↑↓ navigate · enter toggle/edit · esc back · s save";
-    const keys = this.focused
-      ? editingKeys + " · " + modeLabel
-      : `click for keys · /warden config closes`;
-    out.push(theme.bold(theme.fg("accent", "pi-warden config")) + theme.fg("muted", ` · ${entries.length} keys`));
+    const keys = this.focused ? editingKeys : "click for keys · /warden config closes";
+    const pending = edits.size ? theme.fg("warning", ` · ${edits.size} unsaved`) : "";
+    out.push(theme.bold(theme.fg("accent", "pi-warden config")) + pending + theme.fg("muted", ` · ${modeLabel}`));
     out.push(theme.fg("muted", keys));
     out.push(theme.fg("borderMuted", "─".repeat(Math.max(0, width))));
+    const valueColumn = Math.min(26, Math.floor(width / 3));
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]!;
       const isSelected = index === cursor;
@@ -325,7 +325,8 @@ class ConfigPanel implements Component {
         valueStr = typeof entry.value === "string" && entry.value.length > 40 ? entry.value.slice(0, 37) + "…" : String(entry.value);
       }
       const changedMark = changed ? theme.fg("warning", " *") : "";
-      const line = `${indent}${isSelected ? "> " : "  "}${theme.fg("muted", label)} ${theme.fg("text", valueStr)}${changedMark}`;
+      const padded = label.padEnd(valueColumn - indent.length - 2);
+      const line = `${indent}${isSelected ? "> " : "  "}${theme.fg(isSelected ? "accent" : "muted", padded)} ${theme.fg("text", valueStr)}${changedMark}`;
       if (isSelected) {
         out.push(theme.bold(line));
       } else {
