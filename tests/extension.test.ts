@@ -7541,3 +7541,45 @@ test("trace-only security-write notice is not counted as an agent-visible steer 
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+test("session scratch tracks allowed agy-*/work calls without recording blocked calls in scratchPending", async () => withScratchBase(async base => {
+  await writeConfig(JSON.stringify({
+    notices: true,
+    rules: { enabled: false },
+    action: {
+      pathRules: [{ id: "deny-blocked-gen", paths: ["**/blocked-gen/**"], access: "none", onlyIfExists: false, tools: ["write", "edit"], action: "block", message: "blocked scratch path" }],
+    },
+    ...STACK_BAR,
+  }));
+  await sessionStart();
+
+  // 1. Blocked write to a new /tmp subtree must not populate scratchPending.
+  const blockedDir = join(base, "blocked-gen");
+  const blockedFile = join(blockedDir, "out.txt");
+  const blockedInput = { path: blockedFile, content: "x".repeat(1024) };
+  const blocked = await toolCall("write", blockedInput) as { block: boolean; reason: string } | undefined;
+  assert.equal(blocked?.block, true);
+  // Even if the path appears externally and a stray tool_result fires for the same toolCallId, it is not session scratch.
+  await mkdir(blockedDir);
+  await writeFile(blockedFile, "external");
+  await toolResult("write", blockedInput, "stray", false);
+  const rmBlocked = await toolCall("bash", { command: `rm -rf ${blockedDir}` });
+  assert.equal(rmBlocked?.block, undefined);
+  assert.match(notices.at(-1)!.text, /under the temp directory/, "blocked call must never be treated as session scratch");
+
+  // 2. Allowed agy-write creating a new parent under /tmp records session scratch cleanly without retaining input.
+  const agyDir = join(base, "agy-gen");
+  const agyFile = join(agyDir, "out.txt");
+  await runCall("agy-write", { file_path: agyFile, content: "ok" }, async () => {
+    await mkdir(agyDir);
+    await writeFile(agyFile, "ok");
+  });
+  assert.equal(await toolCall("agy-bash", { command: `rm -rf ${agyDir}` }), undefined, "agy-write parent is session scratch");
+  assert.match(notices.at(-1)!.text, /session scratch/);
+
+  // 3. Allowed work batch creating a temp directory via run records session scratch cleanly.
+  const workDir = join(base, "work-gen");
+  await runCall("work", { steps: [{ op: "run", command: `mkdir -p ${workDir}` }] }, () => mkdir(workDir));
+  assert.equal(await toolCall("bash", { command: `rm -rf ${workDir}` }), undefined, "work mkdir is session scratch");
+  assert.match(notices.at(-1)!.text, /session scratch/);
+}));

@@ -826,6 +826,17 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   let turnSnapshot: Promise<SnapshotResult> | undefined;
   let turnJudged = new Set<string>();
   let turnDeferredPaths = new Set<string>();
+  // In-flight tool_call -> tool_result maps stay bounded because blocked calls and aborted turns never emit tool_result.
+  const MAX_PENDING_CALLS = 256;
+  const setBounded = <K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_PENDING_CALLS): void => {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  };
   // Inline tool_result feedback queued by tool_call (rules/slop/sensitive-path) and popped in tool_result.
   const pendingInlineNotes = new Map<string, { text: string; kinds: SteerKind[]; subject: SteerSubject }>();
   // Pre-edit content hashes captured before `edit`/`write` runs so `AttemptWindow` detects A -> B -> A reverts on disk.
@@ -924,8 +935,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   // Paths an earlier call moved or linked data into, under a volatile temp root or a declared scratch root. A later rm
   // of a path equal to, inside, or above one of these is never released, whatever created it.
   const sessionMovedIn = new Set<string>();
-  // Per tool call id: when it started and the temp paths each canonical subcall may create that did not exist yet.
-  const scratchPending = new Map<string, { started: number; entries: Array<{ tool: string; input: Record<string, unknown>; candidates: string[]; moved: string[] }> }>();
+  // Per allowed tool call id: start timestamp and pre-call temp candidates/moved targets; never retains tool input payloads.
+  const scratchPending = new Map<string, { started: number; candidates: string[]; moved: string[]; hasBash: boolean }>();
   const wakePolicy = new WakePolicy(0);
   const runaway = new RunawayMonitor();
   // Runs stopped by the runaway guard for the current user prompt; the first one gets a recovery turn, later ones wait for the user.
@@ -1783,6 +1794,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     pendingAutonomousGate = undefined;
     pendingInlineNotes.clear();
     preEditHashes.clear();
+    scratchPending.clear();
     turnDeferredPaths = new Set();
     prose.reset();
     // Clean up temp output dirs from the previous session.
@@ -2316,6 +2328,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     rulesGuard.turnEnd();
     pendingInlineNotes.clear();
     preEditHashes.clear();
+    scratchPending.clear();
     // ── Conscience: re-assess on unconsumed triggers ──
     const config = configFor(ctx);
     if (config.enabled && isLocalBackendMode(config.typesafeBackend) && event.message.role === "assistant" && Array.isArray(event.message.content)) {
@@ -2360,23 +2373,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       const view = commandOf(sub.tool, sub.input);
       return view !== undefined && (!view.shell || !isReadOnlyCommand(view.command));
     });
-    if (config.stuck.enabled && config.stuck.editRevert && isFileWriteTool(event.toolName)) {
-      const rawPath = inputPathOf(rawInput);
-      if (rawPath) {
-        const preHash = hashFileForRevert(pathResolve(ctx.cwd, rawPath));
-        if (preHash) preEditHashes.set(event.toolCallId, preHash);
-      }
-    }
     const callOutcome = await (async (): Promise<{ block: true; reason: string } | undefined> => {
-    const scratchEntries = subcalls
-      .filter(sub => sub.tool === "bash" || sub.tool === "write")
-      .map(sub => ({
-        tool: sub.tool,
-        input: sub.input,
-        candidates: scratchCandidates(sub.tool, sub.input, sub.cwd),
-        moved: sub.tool === "bash" ? movedInTargets(sub.tool, sub.input, sub.cwd, sessionScratchPaths) : [],
-      }));
-    if (scratchEntries.length) scratchPending.set(event.toolCallId, { started: Date.now(), entries: scratchEntries });
     // ── Conscience: track tool attempts on the selected capability ──
     if (config.conscience.enabled && selectedCapability && !triggerConsumed) {
       if (selectedCapability.kind === "tool" && event.toolName === selectedCapability.id) {
@@ -2902,7 +2899,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
         const delivered = steer(ctx, config, [...noteGuards], allNotes.join("\n\n"), { kind: "action-notes", line: actionFmt.line });
         const notePath = verdict.summary.path ?? allShellWrites[0]?.path;
         if (proceeds && delivered && inlineNotes.length > 0 && config.rules.inlineFeedback && trialArm !== "silent") {
-          pendingInlineNotes.set(event.toolCallId, {
+          setBounded(pendingInlineNotes, event.toolCallId, {
             text: redact(inlineNotes.join("\n\n")),
             kinds: [...inlineKinds],
             subject: notePath ? { path: notePath } : {},
@@ -2997,8 +2994,37 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     notifyDesktop(ctx, config, `Held ${event.toolName}: ${reasons}. The agent will re-plan or ask you in chat.`);
     return { block: true, reason: told ?? steerReason(deliveryVerdict, { canApprove: judge !== undefined }) };
     })();
-    // Ensure `snapshotTree(ctx.cwd)` finishes hashing `startTree` before any fast mutating tool writes to disk.
-    if (!callOutcome && mutatesWorkingTree && turnSnapshot) await turnSnapshot;
+    // Record pre-execution hashes/scratch state only for calls allowed to run; blocked calls never fire tool_result.
+    if (!callOutcome) {
+      // Ensure `snapshotTree(ctx.cwd)` finishes hashing `startTree` before any fast mutating tool writes to disk.
+      if (mutatesWorkingTree && turnSnapshot) await turnSnapshot;
+      if (config.stuck.enabled && config.stuck.editRevert && isFileWriteTool(event.toolName)) {
+        const rawPath = inputPathOf(rawInput);
+        if (rawPath) {
+          const preHash = hashFileForRevert(pathResolve(ctx.cwd, rawPath));
+          if (preHash) setBounded(preEditHashes, event.toolCallId, preHash);
+        }
+      }
+      const candidates = new Set<string>();
+      const moved = new Set<string>();
+      let hasBash = false;
+      for (const sub of subcalls) {
+        if (sub.tool !== "bash" && sub.tool !== "write") continue;
+        if (sub.tool === "bash") hasBash = true;
+        for (const path of scratchCandidates(sub.tool, sub.input, sub.cwd)) candidates.add(path);
+        if (sub.tool === "bash") {
+          for (const path of movedInTargets(sub.tool, sub.input, sub.cwd, sessionScratchPaths)) moved.add(path);
+        }
+      }
+      if (hasBash || candidates.size > 0 || moved.size > 0) {
+        setBounded(scratchPending, event.toolCallId, {
+          started: Date.now(),
+          candidates: [...candidates],
+          moved: [...moved],
+          hasBash,
+        });
+      }
+    }
     return callOutcome;
   });
 
@@ -3025,9 +3051,15 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const scratch = scratchPending.get(event.toolCallId);
     if (scratch) {
       scratchPending.delete(event.toolCallId);
-      for (const entry of scratch.entries) {
-        for (const path of entry.moved) sessionMovedIn.add(path);
-        for (const [path, identity] of createdScratch(entry.tool, entry.input, text, scratch.started, entry.candidates)) sessionScratch.set(path, identity);
+      for (const path of scratch.moved) sessionMovedIn.add(path);
+      if (scratch.candidates.length) {
+        for (const [path, identity] of createdScratch("write", {}, text, scratch.started, scratch.candidates)) sessionScratch.set(path, identity);
+      }
+      if (scratch.hasBash) {
+        for (const sub of guardedSubcallsOf(event.toolName, event.input as Record<string, unknown>, ctx.cwd, event.toolCallId)) {
+          if (sub.tool !== "bash") continue;
+          for (const [path, identity] of createdScratch("bash", sub.input, text, scratch.started, [])) sessionScratch.set(path, identity);
+        }
       }
     }
     pruneScratch(sessionScratch);
