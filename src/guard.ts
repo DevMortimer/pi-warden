@@ -957,6 +957,30 @@ function moverDestination(segment: string, dir: DirPath | undefined, vars: VarVa
 }
 
 /**
+ * Parse a leading `cd -- <literal-absolute-path> &&` prefix before `splitShell` splits on operators inside quotes.
+ */
+export function extractLeadingCd(text: string): { dir: string; rest: string } | undefined {
+  const match = /^\s*cd\s+--\s+((?:\/[A-Za-z0-9_@%+=:,./-]+)|(?:'[^']*'|\\')+)\s*&&(?=\s|$)([\s\S]*)$/.exec(text);
+  if (!match) return undefined;
+  const rawToken = match[1]!;
+  const unquoted = rawToken.startsWith("/")
+    ? rawToken
+    : rawToken.replace(/'([^']*)'|\\'/g, (_m, inner: string | undefined) => inner ?? "'");
+  if (!isAbsolute(unquoted) || unquoted.split(/[\\/]/).includes("..")) return undefined;
+  return { dir: resolve(unquoted), rest: match[2]!.trimStart() };
+}
+
+function cdOperands(segment: string): Array<{ word: string; raw: string }> | undefined {
+  const words = shellWords(segment);
+  if (!words) return undefined;
+  let index = 0;
+  while (index < words.length && (STATEMENT_WORDS.has(words[index]!.word) || WRAPPERS.has(words[index]!.word) || /^[A-Za-z_]\w*=/.test(words[index]!.word))) index++;
+  const headWord = words[index]?.word.replace(/^.*\//, "");
+  if (headWord !== "cd" && headWord !== "pushd") return undefined;
+  return words.slice(index + 1);
+}
+
+/**
  * A `cd` or `pushd` segment: the directory it moves to, and whether it is a change the guard does not read (`popd`,
  * `cd -`, `eval`, `builtin cd`, `command cd`, `source`, `.`). Undefined when the segment moves nothing.
  */
@@ -966,13 +990,25 @@ function cdDirectory(segment: string, base: DirPath, vars: VarValues | undefined
   if (head.word === "popd" || head.word === "eval" || head.word === "source" || head.word === ".") return { dir: { kind: "unknown" }, changed: true };
   if (head.word !== "cd" && head.word !== "pushd") return undefined;
   if (head.skipped.some(token => token === "builtin" || token === "command")) return { dir: { kind: "unknown" }, changed: true };
-  const operands = head.rest;
+  const parsed = cdOperands(segment);
+  const operands = parsed ?? head.rest.map(word => ({ word, raw: word }));
   // `cd -` swaps the last directory, a change this guard does not follow; `cd` alone goes home and `cd a b` is not a
   // directory it reads, so those keep today's reading for relative targets.
-  if (operands.length === 1 && operands[0] === "-") return { dir: { kind: "unknown" }, changed: true };
-  const dirs = operands.filter(token => !token.startsWith("-"));
+  if (operands.length === 1 && operands[0]!.word === "-") return { dir: { kind: "unknown" }, changed: true };
+  const dirs: Array<{ word: string; raw: string }> = [];
+  let endOfFlags = false;
+  for (const token of operands) {
+    if (!endOfFlags && token.word === "--") { endOfFlags = true; continue; }
+    if (!endOfFlags && token.word.startsWith("-")) continue;
+    dirs.push(token);
+  }
   if (dirs.length !== 1) return { dir: { kind: "unknown" } };
-  const moved = resolveWord(dirs[0]!, base, vars);
+  const target = dirs[0]!;
+  // A pure single-quoted absolute path is literal in bash even if it holds `$`, `` ` ``, or `\`.
+  if (/^(?:'[^']*'|\\')+$/.test(target.raw) && isAbsolute(target.word) && !target.word.split(/[\\/]/).includes("..")) {
+    return { dir: { kind: "path", path: resolve(target.word) } };
+  }
+  const moved = resolveWord(target.word, base, vars);
   if (moved.kind === "path") return { dir: { kind: "path", path: moved.path } };
   return { dir: moved.kind === "temp" ? { kind: "temp", key: moved.key } : { kind: "unknown" } };
 }
@@ -982,10 +1018,15 @@ function cdDirectory(segment: string, base: DirPath, vars: VarValues | undefined
  * directory change the guard does not read stands before it. Until one moves it the entry is undefined, so a relative
  * target keeps today's reading; a `cd` this guard cannot read makes it unknown.
  */
-function effectiveDirs(segments: readonly string[], cwd: string | undefined, vars?: readonly VarValues[] | undefined): { dirs: (DirPath | undefined)[]; changed: boolean[] } {
+function effectiveDirs(
+  segments: readonly string[],
+  cwd: string | undefined,
+  vars?: readonly VarValues[] | undefined,
+  initialDir?: DirPath,
+): { dirs: (DirPath | undefined)[]; changed: boolean[] } {
   const dirs: (DirPath | undefined)[] = [];
   const changed: boolean[] = [];
-  let dir: DirPath | undefined;
+  let dir: DirPath | undefined = initialDir;
   let unread = false;
   for (let index = 0; index < segments.length; index++) {
     dirs.push(dir);
@@ -1040,8 +1081,10 @@ export function movedInTargets(tool: string, input: Record<string, unknown>, cwd
   if (!command) return [];
   const roots = [...volatileTempRoots(), ...scratchRoots];
   if (!roots.length) return [];
-  const segments = splitShell(stripDataText(command).text);
-  const { dirs } = effectiveDirs(segments, cwd);
+  const stripped = stripDataText(command).text;
+  const lead = extractLeadingCd(stripped);
+  const segments = splitShell(lead ? lead.rest : stripped);
+  const { dirs } = effectiveDirs(segments, cwd, undefined, lead ? { kind: "path", path: lead.dir } : undefined);
   const found = new Set<string>();
   for (let index = 0; index < segments.length; index++) {
     const mover = moverDestination(segments[index]!, dirs[index] ?? cwdPath(cwd), undefined);
@@ -1079,7 +1122,7 @@ function classifyRm(segment: string, cwd?: string, scratch?: ScratchRecords, con
   // the project lives: the scratch and temp-subtree rules below answer first for a project under a temp root otherwise.
   if (targets.some(target => deletesProject(target, cwd, ephemeralRoots))) return DANGEROUS_TARGET;
   const budget = scratchBudget();
-  const exemptions = context !== undefined;
+  const exemptions = context !== undefined && context.exemptions !== false;
   // A command or an earlier call that moved or linked data into a target keeps it: nothing about it is provable then.
   const clean = (target: WordPath): boolean => !context?.unreadMover && !movesInto(target, context?.moved) && !movedInEarlier(target, context?.recorded);
   if (exemptions && targets.length && targets.every(target => clean(target) && isScratchTarget(target, scratch, context, budget))) {
@@ -1087,8 +1130,8 @@ function classifyRm(segment: string, cwd?: string, scratch?: ScratchRecords, con
   }
   if (dangerousTarget && targets.length) {
     const roots = exemptions ? context.tempRoots?.() ?? volatileTempRoots() : [];
-    const allowedSubtree = (target: WordPath): boolean => (roots.length > 0 && isTempSubtree(target, roots)) || isEphemeralSubtree(target, ephemeralRoots, cwd);
-    if ((roots.length || ephemeralRoots.length) && targets.every(target => clean(target) && allowedSubtree(target))) {
+    const allowedSubtree = (target: WordPath): boolean => (roots.length > 0 && isTempSubtree(target, roots)) || (exemptions && isEphemeralSubtree(target, ephemeralRoots, cwd));
+    if (exemptions && (roots.length || ephemeralRoots.length) && targets.every(target => clean(target) && allowedSubtree(target))) {
       const underTemp = roots.length > 0 && targets.every(target => isTempSubtree(target, roots));
       return {
         id: "rm-temp-subtree",
@@ -1389,6 +1432,8 @@ interface RmContext {
   unreadMover?: boolean | undefined;
   /** Destinations earlier calls moved into a volatile temp root or a declared scratch root. */
   recorded?: readonly string[] | undefined;
+  /** Whether scratch/temp/ephemeral exemptions may release this command (false under privilege escalation or data-moving commands). */
+  exemptions?: boolean | undefined;
   /** The directory a relative target resolves against, after a `cd` or `pushd` earlier in the same command. */
   dir?: DirPath | undefined;
   /** Whether a directory change the guard does not read (`popd`, `eval`, `cd -`, …) stands before this segment. */
@@ -2176,31 +2221,42 @@ function compileUserRule(raw: CommandRule, defaultSeverity: Severity): CompiledU
 
 /** Classify every recursive rm segment with the placement and ephemeral-root context shared by pattern matching and violations. */
 function classifiedRmSegments(raw: string, command: string, cwd: string | undefined, options: PatternOptions | undefined): Array<{ segment: string; hit: PatternHit | undefined }> {
+  const rawLead = extractLeadingCd(raw);
+  const cmdLead = extractLeadingCd(command);
+  const effectiveRaw = rawLead ? rawLead.rest : raw;
+  const effectiveCommand = cmdLead ? cmdLead.rest : command;
+  const initialDir: DirPath | undefined = rawLead
+    ? { kind: "path", path: rawLead.dir }
+    : cmdLead
+      ? { kind: "path", path: cmdLead.dir }
+      : undefined;
   // A command that raises privileges anywhere (`sudo`, `doas`, `su -c`, a heredoc fed to `sudo bash`) deletes as someone else,
   // and one that moves, links, copies, or extracts data can fill a path after the birth-time walk: no recorded scratch.
-  const privileged = PRIVILEGED.test(command);
-  const movesIn = MOVES_IN.test(unquoted(raw)) || MOVES_IN.test(unquoted(command));
+  const privileged = PRIVILEGED.test(effectiveCommand);
+  const movesIn = MOVES_IN.test(unquoted(effectiveRaw)) || MOVES_IN.test(unquoted(effectiveCommand));
   const scratch = privileged || movesIn || !scratchPlatform(options?.platform) ? undefined : options?.scratch;
   // The rm segments read the command word before data is blanked (`cat <(r''m …)`); the rules keep the typed text.
-  const plain = plainRmWords(raw);
-  const segments = splitShell(plain === raw ? command : stripDataText(plain).text);
+  const plain = plainRmWords(effectiveRaw);
+  const segments = splitShell(plain === effectiveRaw ? effectiveCommand : stripDataText(plain).text);
   // A command that mounts, attaches, binds, or syncs data in with its source removed can put existing data under a
   // path a later `rm` deletes, and the birth-time walk cannot see it: no release rule applies at all then.
-  const blocked = privileged || MOVES_DATA_IN.test(unquoted(command)) || MOVES_DATA_IN.test(unquoted(raw));
+  const blocked = privileged || MOVES_DATA_IN.test(unquoted(effectiveCommand)) || MOVES_DATA_IN.test(unquoted(effectiveRaw));
   // Read the cheap volatile temp roots only when a recursive rm needs them; the macOS /var/folders walk is lazier.
   let volatile: string[] | undefined;
   const volatileRoots = () => (volatile ??= disposableTempRoots());
-  const scratchVars = blocked || unreadVariableSink(command) ? undefined : commandVars(segments, volatileRoots, variableWrites(command));
+  const scratchVars = blocked || unreadVariableSink(effectiveCommand) ? undefined : commandVars(segments, volatileRoots, variableWrites(effectiveCommand));
   const scratchRoots = blocked ? undefined : options?.scratchPaths;
   const ephemeralRoots = blocked ? undefined : resolveEphemeralRoots(options?.ephemeralRoots);
   // `mv` and `ln` in the same command put data under their destination; a target that relates to one keeps the hold.
   // A mover word the per-segment parse cannot read (`bash -c 'mv a b'`, `xargs ln -s a b`) keeps every hold as well.
-  const { dirs, changed } = effectiveDirs(segments, cwd, scratchVars);
+  const { dirs, changed } = effectiveDirs(segments, cwd, scratchVars, initialDir);
   const moved = blocked ? [] : segments.map((segment, index) => moverDestination(segment, dirs[index] ?? cwdPath(cwd), scratchVars?.[index])).filter((mover): mover is Mover => mover !== undefined);
   const unread = blocked ? false : unreadMover(segments);
   return segments.map((segment, index) => ({
     segment,
-    hit: classifyRm(segment, cwd, scratch, blocked ? undefined : { vars: scratchVars?.[index], roots: scratchRoots, ephemeralRoots, tempRoots: volatileRoots, moved, unreadMover: unread, recorded: options?.movedIn, dir: dirs[index], dirChanged: changed[index] }),
+    hit: classifyRm(segment, cwd, scratch, blocked
+      ? { exemptions: false, dir: dirs[index], dirChanged: changed[index] }
+      : { vars: scratchVars?.[index], roots: scratchRoots, ephemeralRoots, tempRoots: volatileRoots, moved, unreadMover: unread, recorded: options?.movedIn, dir: dirs[index], dirChanged: changed[index] }),
   }));
 }
 

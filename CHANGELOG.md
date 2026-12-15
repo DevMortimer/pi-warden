@@ -8,6 +8,14 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.4
+
+### Fixed
+
+- Tightened credential masking (`src/redact.ts`) so code expressions (`new_tokens = min(`, slices like `prompt_ids[1:]`), package version pins (`pkg@1.2.3`), `sk-owner/repo` path slugs, and JSON-escaped prose (`\n`, `\r`, `\t`) no longer trigger false-positive `[redacted]` banners, and stopped arming session `secret` taint when `security.maskOutput: true` already masked every detected credential before the model saw the output (`maskOutput: false` and direct secret-file reads still arm `secret` taint). (#241)
+- Extended pre-execution `tool_call` action, taint, config-write, sensitive-path, and System-0 rules guarding to `agy-bash`, `agy-read`, `agy-edit`, `agy-write` (`edits` and `Target`/`Replacement` shapes), and multi-step batch `work` operations (`run`, `read`, `edit`, `write`, `patch`) while preserving `ctx.cwd` as the project containment root for custom-`cwd` `work` `run` steps, merging subcall judgments worst-case, and requiring every taint-sink step in a batch to pass `taint.jevDeclassify` individually before declassifying `taint-lethal-trifecta`. (#241)
+- Extended `localFastGate` to skip benign `agy-bash` commands and `rm -rf` inside `action.ephemeralRoots`, stripped `pi-warden`'s own static security banners before running offline prompt-injection heuristics on untrusted tool results, kept `scratchPending` bounded and payload-free across blocked calls, and excluded trace/status-only notices from `steer-stats.json` follow/dispute tracking. (#241)
+
 ## 2.21.3
 
 ### Fixed
