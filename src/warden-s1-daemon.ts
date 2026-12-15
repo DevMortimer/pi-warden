@@ -1,6 +1,20 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +34,7 @@ export const DEFAULT_LOCK_TIMEOUT_MS = 35_000;
 export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 export const ONNX_MIN_TIMEOUT_MS = 25_000;
 export const ONNX_DEFAULT_TIMEOUT_CUTOFF_MS = 5_000;
+export const DAEMON_LOG_MAX_BYTES = 2 * 1024 * 1024;
 
 export type WardenS1Runtime = "mlx" | "onnx";
 
@@ -65,6 +80,7 @@ export interface EnsureDaemonOptions {
   readonly startupTimeoutMs?: number;
   readonly lockTimeoutMs?: number;
   readonly healthTimeoutMs?: number;
+  readonly logMaxBytes?: number;
 }
 
 export interface DaemonStatus {
@@ -121,6 +137,82 @@ export function daemonLockPath(stateDir: string): string {
 
 export function daemonPagesPath(stateDir: string): string {
   return join(stateDir, "pages");
+}
+
+export function daemonLogPath(stateDir: string): string {
+  return join(stateDir, "warden-s1-daemon.log");
+}
+
+function closeFdQuiet(fd: number): boolean {
+  try {
+    closeSync(fd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function unlinkQuiet(path: string): boolean {
+  try {
+    unlinkSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Rotates `warden-s1-daemon.log` to `.1` when at or above `maxBytes`, keeping total on-disk log size <= 2 * maxBytes. */
+export function rotateDaemonLogIfNeeded(logPath: string, maxBytes = DAEMON_LOG_MAX_BYTES): boolean {
+  const limit = Math.max(1024, Math.floor(maxBytes));
+  let size: number;
+  try {
+    size = statSync(logPath).size;
+  } catch {
+    return false;
+  }
+  if (size < limit) return false;
+  const backupPath = `${logPath}.1`;
+  if (size > limit) {
+    // Keep only the newest `limit` bytes when rotating an oversized pre-existing log so `.log.1` stays bounded too.
+    const tmpPath = `${backupPath}.${process.pid}.tmp`;
+    const buf = Buffer.allocUnsafe(limit);
+    let bytesRead = 0;
+    let srcFd: number | undefined;
+    let dstFd: number | undefined;
+    try {
+      srcFd = openSync(logPath, "r");
+      let readPos = size - limit;
+      while (bytesRead < limit) {
+        const n = readSync(srcFd, buf, bytesRead, limit - bytesRead, readPos + bytesRead);
+        if (n <= 0) break;
+        bytesRead += n;
+      }
+      closeSync(srcFd);
+      srcFd = undefined;
+      dstFd = openSync(tmpPath, "w", 0o600);
+      let written = 0;
+      while (written < bytesRead) {
+        const n = writeSync(dstFd, buf, written, bytesRead - written);
+        if (n <= 0) break;
+        written += n;
+      }
+      closeSync(dstFd);
+      dstFd = undefined;
+      renameSync(tmpPath, backupPath);
+      unlinkSync(logPath);
+      return true;
+    } catch {
+      if (srcFd !== undefined) closeFdQuiet(srcFd);
+      if (dstFd !== undefined) closeFdQuiet(dstFd);
+      unlinkQuiet(tmpPath);
+    }
+  }
+  try {
+    renameSync(logPath, backupPath);
+    return true;
+  } catch {
+    return unlinkQuiet(logPath);
+  }
 }
 
 export function daemonPidsDir(stateDir: string): string {
@@ -549,11 +641,20 @@ function resolveOnnxWorkerSpawnSpec(): { command: string; prefixArgs: string[] }
 }
 
 function readLogTail(logPath: string, maxChars = 1500): string {
+  let fd: number | undefined;
   try {
-    const raw = readFileSync(logPath, "utf8");
+    const size = statSync(logPath).size;
+    if (size <= 0) return "";
+    const byteWindow = Math.min(size, maxChars * 4);
+    const buf = Buffer.allocUnsafe(byteWindow);
+    fd = openSync(logPath, "r");
+    const n = readSync(fd, buf, 0, byteWindow, size - byteWindow);
+    const raw = buf.subarray(0, n).toString("utf8");
     return raw.length > maxChars ? raw.slice(-maxChars) : raw;
   } catch {
     return "";
+  } finally {
+    if (fd !== undefined) closeFdQuiet(fd);
   }
 }
 
@@ -608,8 +709,10 @@ export async function ensureWardenS1Daemon(options: EnsureDaemonOptions): Promis
     const token = randomBytes(32).toString("hex");
     const stateFile = daemonMetadataPath(stateDir);
     const pageDir = join(stateDir, "pages");
-    const logPath = join(stateDir, "warden-s1-daemon.log");
+    const logPath = daemonLogPath(stateDir);
+    const logMaxBytes = Math.max(1024, Math.floor(options.logMaxBytes ?? DAEMON_LOG_MAX_BYTES));
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    rotateDaemonLogIfNeeded(logPath, logMaxBytes);
 
     let command: string;
     let args: string[];
@@ -629,6 +732,10 @@ export async function ensureWardenS1Daemon(options: EnsureDaemonOptions): Promis
         stateFile,
         "--page-dir",
         pageDir,
+        "--log-file",
+        logPath,
+        "--log-max-bytes",
+        String(logMaxBytes),
         "--idle-shutdown-sec",
         String(idleShutdownSec),
         "--token",

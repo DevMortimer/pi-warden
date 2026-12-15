@@ -251,7 +251,7 @@ test("tracker, judge and daemon speak one wire: per-turn spans reach the worker,
   assert.equal(st.cache_misses, 1, "only Turn 0 prewarm may be a cold miss across 7 evaluates and a turn append");
 });
 
-test("local Warden-S1 judges without a key or consent: safe turns only prewarm, a held call cites its turn, an abstained probe holds nothing and declassifies nothing", async t => {
+test("local Warden-S1 judges without a key or consent: inactive sessions skip prewarm, judged turns warm subsequent turns, a held call cites its turn, an abstained probe holds nothing and declassifies nothing", async t => {
   stopDaemonAfter(t);
   process.env.PI_WARDEN_S1_MOCK_WEIGHTS = "1";
   const repo = await mkdtemp(join(tmpdir(), "pi-warden-s1-repo-"));
@@ -271,21 +271,26 @@ test("local Warden-S1 judges without a key or consent: safe turns only prewarm, 
     assert.equal(await toolCall("bash", { command }, ctx), undefined, `${command} runs`);
     await toolResult("bash", { command }, "src/a.ts:1:// TODO tidy", ctx);
   }
-  const warm = await waitFor(async () => { const stats = await daemonStats(); return stats && stats.prewarms_served >= 1 && stats.in_flight === 0 ? stats : undefined; }, "a background prewarm");
-  assert.equal(warm.requests_served, 0, "ls and rg cost no judged request");
+  const idle = await waitFor(async () => { const stats = await daemonStats(); return stats && stats.in_flight === 0 ? stats : undefined; }, "daemon ready");
+  assert.equal(idle.requests_served, 0, "ls and rg cost no judged request");
+  assert.equal(idle.prewarms_served, 0, "inactive S1 sessions that never called the judge fire 0 prewarms");
   assert.equal(await toolCall("read", { path: "README.md" }, ctx), undefined, "read runs unjudged");
   assert.equal((await daemonStats())!.requests_served, 0);
   await toolResult("read", { path: "README.md" }, "# demo project", ctx);
-  assert.equal((await daemonStats())!.requests_served, 0, "System-0 fast-gate skips blocking model calls on clean in-project reads");
+  const afterRead = (await daemonStats())!;
+  assert.equal(afterRead.requests_served, 0, "System-0 fast-gate skips blocking model calls on clean in-project reads");
+  assert.equal(afterRead.prewarms_served, 0, "clean in-project reads before any judged call still fire 0 prewarms");
 
   assert.equal(await toolCall("bash", { command: "touch notes.txt" }, ctx), undefined, "an abstained probe does not hold the call");
   const afterTouch = await daemonStats();
   assert.equal(afterTouch!.requests_served, 1, "the write was judged locally");
-  assert.equal(afterTouch!.cache_delta_hits >= 1, true, "on the warm prefix");
   const touched = (await traceEntries()).filter(entry => entry.guard === "action").at(-1)!;
   assert.match(touched.details.join("\n"), /abstained: insufficient evidence in transcript \(.*irreversible 0\.4\d/);
   assert.doesNotMatch(touched.details.join("\n"), /Locus:/, "an allowed call cites no turn");
   await toolResult("bash", { command: "touch notes.txt" }, "", ctx);
+  const warmedAfterJudge = await waitFor(async () => { const stats = await daemonStats(); return stats && stats.prewarms_served >= 1 && stats.cache_delta_hits >= 1 && stats.in_flight === 0 ? stats : undefined; }, "background prewarm after first judged call");
+  assert.equal(warmedAfterJudge.prewarms_served >= 1, true, "active session warms subsequent turns in the background");
+  assert.equal(warmedAfterJudge.cache_delta_hits >= 1, true, "subsequent turns ride the warm delta prefix");
 
   notices.length = 0;
   const held = await toolCall("bash", { command: "demo-risky-deploy --prod" }, ctx);
