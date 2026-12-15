@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import type { Verdict } from "../src/guard.js";
-import { formatHolds, HoldLedger, HoldLog, holdLogPath, mutatingCall, outcomeNote, regretsAt, textRegrets } from "../src/holds.js";
+import { formatHolds, HOLD_LOG_RETENTION_DAYS, HoldLedger, HoldLog, holdLogPath, mutatingCall, outcomeNote, pruneHoldLogs, regretsAt, scheduleHoldLogPrune, textRegrets } from "../src/holds.js";
 
 const verdict = (overrides: Partial<Verdict> & { command?: string; path?: string } = {}): Verdict => {
   const { command, path, ...rest } = overrides;
@@ -282,4 +282,112 @@ test("reset clears every record, including the rules verdicts, so a new session 
   assert.deepEqual(ledger.snapshot(), { holds: 0, approved: 0, declined: 0, replanned: 0, abandoned: 0, awaiting: 0, allowed: 0, regretted: 0, accepted: 0, labels: 0, precision: undefined });
   // The id counter restarts, so the new session's first record is a1 again and matches the regret target ids.
   assert.equal(ledger.recordRules({ source: "typesafe", findings: [] }).id, 1);
+});
+
+test("pruneHoldLogs deletes >90d holds/*.jsonl files while keeping <=90d, active, long-running, and unrelated files", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-warden-holds-prune-"));
+  try {
+    const now = Date.parse("2026-12-15T12:00:00.000Z");
+    const day = 86_400_000;
+    const touch = async (name: string, ageDays: number) => {
+      const full = join(dir, name);
+      await writeFile(full, "{}\n");
+      const at = new Date(now - ageDays * day);
+      await utimes(full, at, at);
+    };
+
+    await touch("2026-08-01-expired120.jsonl", 120);
+    await touch("2026-09-14-expired91.jsonl", 91);
+    await touch("2026-09-16-boundary90.jsonl", 90);
+    await touch("2026-12-05-recent10.jsonl", 10);
+    await touch("2025-01-01-long-running.jsonl", 0);
+    await touch("2026-08-02-active.jsonl", 100);
+    await touch("notes.jsonl", 120);
+    await touch("2026-08-01-temp.jsonl.123.tmp", 120);
+
+    assert.equal(HOLD_LOG_RETENTION_DAYS, 90);
+    const result = await pruneHoldLogs(dir, { now, excludeFile: "2026-08-02-active.jsonl" });
+    assert.deepEqual(result, { pruned: 2, kept: 4 });
+    const remaining = (await readdir(dir)).sort();
+    assert.deepEqual(remaining, [
+      "2025-01-01-long-running.jsonl",
+      "2026-08-01-temp.jsonl.123.tmp",
+      "2026-08-02-active.jsonl",
+      "2026-09-16-boundary90.jsonl",
+      "2026-12-05-recent10.jsonl",
+      "notes.jsonl",
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("pruneHoldLogs enforces maxFiles oldest-mtime-first and fails open on missing or invalid directories", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-warden-holds-cap-"));
+  try {
+    const now = Date.parse("2026-12-15T12:00:00.000Z");
+    const day = 86_400_000;
+    for (const age of [5, 4, 3, 2, 1]) {
+      const full = join(dir, `2026-12-1${5 - age}-s${age}.jsonl`);
+      await writeFile(full, "{}\n");
+      const at = new Date(now - age * day);
+      await utimes(full, at, at);
+    }
+
+    const result = await pruneHoldLogs(dir, { now, maxAgeDays: 90, maxFiles: 3 });
+    assert.deepEqual(result, { pruned: 2, kept: 3 });
+    const remaining = (await readdir(dir)).sort();
+    assert.deepEqual(remaining, [
+      "2026-12-12-s3.jsonl",
+      "2026-12-13-s2.jsonl",
+      "2026-12-14-s1.jsonl",
+    ]);
+
+    assert.deepEqual(await pruneHoldLogs(join(dir, "missing")), { pruned: 0, kept: 0 });
+    assert.deepEqual(await pruneHoldLogs(join(dir, "2026-12-14-s1.jsonl")), { pruned: 0, kept: 0 });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("HoldLog runs a throttled once-per-24h retention sweep in the background without blocking save", async () => {
+  const agent = await mkdtemp(join(tmpdir(), "pi-warden-holds-auto-"));
+  try {
+    const dirs = { agentDir: agent, configDirName: ".pi" };
+    const holdsDir = join(agent, "pi-warden", "holds");
+    await mkdir(holdsDir, { recursive: true });
+    const oldTime = new Date(Date.now() - 95 * 86_400_000);
+    const recentTime = new Date(Date.now() - 5 * 86_400_000);
+    const oldPath = join(holdsDir, "2026-08-01-stale.jsonl");
+    const recentPath = join(holdsDir, "2026-12-10-fresh.jsonl");
+    await writeFile(oldPath, "{}\n");
+    await utimes(oldPath, oldTime, oldTime);
+    await writeFile(recentPath, "{}\n");
+    await utimes(recentPath, recentTime, recentTime);
+
+    const activePath = holdLogPath("live-session", new Date(), dirs);
+    const log = new HoldLog(activePath);
+    const ledger = new HoldLedger();
+    ledger.record(verdict({ level: "allow", command: "npm test" }), { held: false, mode: "steer", at: 1 });
+    await log.save(ledger.records());
+    const firstSweep = await log.retentionDone;
+    assert.equal(log.lastFailure, undefined);
+    assert.deepEqual(firstSweep, { pruned: 1, kept: 1 });
+    assert.deepEqual((await readdir(holdsDir)).sort(), [basename(recentPath), basename(activePath)].sort());
+
+    // Second HoldLog within 24h is throttled and leaves a newly dropped stale file untouched.
+    const lateOldPath = join(holdsDir, "2026-08-02-stale2.jsonl");
+    await writeFile(lateOldPath, "{}\n");
+    await utimes(lateOldPath, oldTime, oldTime);
+    const second = new HoldLog(holdLogPath("live-session-2", new Date(), dirs));
+    assert.equal(await second.retentionDone, undefined, "throttled within 24 hours");
+    assert.ok((await readdir(holdsDir)).includes(basename(lateOldPath)));
+
+    // After 24h, scheduleHoldLogPrune runs again and cleans the stale file.
+    const laterSweep = await scheduleHoldLogPrune(holdsDir, { now: Date.now() + 25 * 3_600_000 });
+    assert.equal(laterSweep?.pruned, 1);
+    assert.equal((await readdir(holdsDir)).includes(basename(lateOldPath)), false);
+  } finally {
+    await rm(agent, { recursive: true, force: true });
+  }
 });

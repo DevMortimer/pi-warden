@@ -12,6 +12,7 @@ import { serialize, writeFileAtomic } from "./atomic.js";
 import { userConfigPath } from "./config.js";
 import type { HostDirs } from "./host-dirs.js";
 import { defaultHostDirs } from "./host-dirs.js";
+import { canonicalProjectRoot } from "./learning.js";
 import { redact } from "./redact.js";
 
 export const LOOP_CHARS = 160;
@@ -46,13 +47,44 @@ export function emptyLoopStore(): LoopStore {
   return { next: 1, loops: [] };
 }
 
+const MAX_LEGACY_KEYS = 128;
+const MAX_LEGACY_PER_KEY = 16;
+const legacyLoopPaths = new Map<string, Set<string>>();
+
+function rawLoopsPath(projectKey: string, session: string, dirs: HostDirs = defaultHostDirs()): string {
+  const project = createHash("sha256").update(projectKey).digest("hex").slice(0, 12);
+  return join(dirname(userConfigPath(dirs)), "loops", project, `${session.replace(/[^\w.-]/g, "_")}.json`);
+}
+
+function rememberLegacyLoopPath(canonicalPath: string, legacyPath: string): void {
+  if (canonicalPath === legacyPath) return;
+  let known = legacyLoopPaths.get(canonicalPath);
+  if (known) {
+    legacyLoopPaths.delete(canonicalPath);
+  } else {
+    if (legacyLoopPaths.size >= MAX_LEGACY_KEYS) {
+      const oldest = legacyLoopPaths.keys().next().value;
+      if (oldest !== undefined) legacyLoopPaths.delete(oldest);
+    }
+    known = new Set<string>();
+  }
+  if (!known.has(legacyPath) && known.size >= MAX_LEGACY_PER_KEY) {
+    const oldest = known.values().next().value;
+    if (oldest !== undefined) known.delete(oldest);
+  }
+  known.add(legacyPath);
+  legacyLoopPaths.set(canonicalPath, known);
+}
+
 /**
- * One file per session, in a folder per project: the working directory's hash keeps another project's session with the
- * same id apart, and the id keeps another session of this project apart.
+ * One file per session, in a folder per canonical repository/project: linked git worktrees share the project folder
+ * while keeping every session isolated by its own session id file.
  */
 export function loopsPath(cwd: string, session: string, dirs: HostDirs = defaultHostDirs()): string {
-  const project = createHash("sha256").update(cwd).digest("hex").slice(0, 12);
-  return join(dirname(userConfigPath(dirs)), "loops", project, `${session.replace(/[^\w.-]/g, "_")}.json`);
+  const canonical = canonicalProjectRoot(cwd);
+  const target = rawLoopsPath(canonical, session, dirs);
+  if (canonical !== cwd) rememberLegacyLoopPath(target, rawLoopsPath(cwd, session, dirs));
+  return target;
 }
 
 const isLoop = (value: unknown): value is Loop => {
@@ -61,20 +93,41 @@ const isLoop = (value: unknown): value is Loop => {
     && (loop.status === "open" || loop.status === "done" || loop.status === "dropped");
 };
 
-/** A missing file is an empty store; an unreadable or malformed one throws, so a write never replaces loops it could not read. */
-export async function readLoops(path: string): Promise<LoopStore> {
-  let text: string;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyLoopStore();
-    throw error;
-  }
+function parseLoopStore(text: string): LoopStore {
   const raw = JSON.parse(text) as { next?: unknown; loops?: unknown };
   if (typeof raw !== "object" || raw === null || !Array.isArray(raw.loops)) throw new Error("the loops file has no loops list");
   const loops = raw.loops.filter(isLoop);
   const next = typeof raw.next === "number" ? raw.next : Math.max(0, ...loops.map(loop => loop.id)) + 1;
   return { next, loops };
+}
+
+export interface ReadLoopsOptions {
+  /** Legacy raw-worktree session paths checked only when `path` does not exist yet. */
+  fallbackPaths?: readonly string[];
+}
+
+/**
+ * A missing file is an empty store; when `path` does not exist yet, a remembered legacy raw-worktree file for the same
+ * session is read as fallback. An unreadable or malformed file throws so a write never replaces loops it could not read.
+ */
+export async function readLoops(path: string, options: ReadLoopsOptions = {}): Promise<LoopStore> {
+  try {
+    return parseLoopStore(await readFile(path, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const fallbacks = new Set<string>();
+  for (const extra of options.fallbackPaths ?? []) if (extra && extra !== path) fallbacks.add(extra);
+  for (const remembered of legacyLoopPaths.get(path) ?? []) if (remembered !== path) fallbacks.add(remembered);
+  for (const fallback of fallbacks) {
+    try {
+      return parseLoopStore(await readFile(fallback, "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+  }
+  return emptyLoopStore();
 }
 
 /** Written whole to a temporary file and renamed, so a crash never leaves half a file. */
