@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { ArmingTracker } from "../src/arming.js";
-import { applyProjectOverrides, applyUserOverrides, defaultConfig, loadConfig, loosenNotice, loosenRecordPath, loosenedChecks, readLoosenRecord, readProjectConfig, setUserSetting, userConfigPath, writeLoosenRecord } from "../src/config.js";
+import { applyProjectOverrides, applyUserOverrides, defaultConfig, loadConfig, loosenNotice, loosenRecordPath, loosenedChecks, readLoosenRecord, readProjectConfig, readUserConfig, setUserSetting, userConfigPath, writeLoosenRecord, writeUserConfig } from "../src/config.js";
 import { completeConfig } from "../src/shape.js";
 
 let temporary: string;
@@ -253,6 +253,18 @@ test("loadConfig merges user then trusted project file, and survives malformed f
 
   await writeFile(path, "{ not json");
   assert.equal(loadConfig().typesafe, false, "malformed user file falls back to defaults");
+  assert.deepEqual(readUserConfig(), {}, "read-only user config stays fail-open on malformed JSON");
+  assert.throws(() => setUserSetting("typesafe", true), /Refusing to overwrite .*invalid JSON/);
+  assert.throws(() => writeUserConfig({ typesafe: true }), /Refusing to overwrite .*invalid JSON/);
+  assert.equal(await readFile(path, "utf8"), "{ not json", "malformed user file is preserved byte-for-byte");
+
+  await writeFile(path, "[]\n");
+  assert.equal(loadConfig().typesafe, false, "non-object root falls back to defaults");
+  assert.throws(() => setUserSetting("enabled", false), /Refusing to overwrite .*must be an object/);
+  assert.throws(() => writeUserConfig({ enabled: false }), /Refusing to overwrite .*must be an object/);
+  assert.equal(await readFile(path, "utf8"), "[]\n", "non-object user file is preserved byte-for-byte");
+
+  await rm(path);
   setUserSetting("typesafe", true);
   setUserSetting("enabled", false);
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { typesafe: true, enabled: false });
