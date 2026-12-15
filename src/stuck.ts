@@ -126,9 +126,45 @@ function tail(text: string, limit: number): string {
   return text.length <= limit ? text : `[${text.length - limit} earlier chars] …${text.slice(-limit)}`;
 }
 
+/** Content part shape accepted from Pi, Anthropic, and MCP tool results. */
+export interface ResultContentPart {
+  type: string;
+  text?: string;
+  data?: string | Uint8Array;
+  mimeType?: string;
+  mediaType?: string;
+  url?: string;
+  source?: {
+    type?: string;
+    data?: string | Uint8Array;
+    media_type?: string;
+    mimeType?: string;
+    url?: string;
+  };
+}
+
 /** Text content of a tool result, without images. */
-export function resultText(content: ReadonlyArray<{ type: string; text?: string }>): string {
+export function resultText(content: ReadonlyArray<ResultContentPart>): string {
   return content.filter(part => part.type === "text" && typeof part.text === "string").map(part => part.text as string).join("\n");
+}
+
+/** SHA-256 digests of image blocks so updated screenshots at the same path get distinct output keys. */
+function imageDigests(content: ReadonlyArray<ResultContentPart>): string[] {
+  const digests: string[] = [];
+  for (const part of content) {
+    if (part.type !== "image") continue;
+    const payload = part.data ?? part.source?.data;
+    const mime = part.mimeType ?? part.mediaType ?? part.source?.mimeType ?? part.source?.media_type ?? "";
+    if (typeof payload === "string" || payload instanceof Uint8Array) {
+      digests.push(createHash("sha256").update(mime).update("\0").update(payload).digest("hex"));
+      continue;
+    }
+    const url = part.url ?? part.source?.url;
+    if (typeof url === "string") {
+      digests.push(createHash("sha256").update(mime).update("\0url:").update(url).digest("hex"));
+    }
+  }
+  return digests;
 }
 
 /** Non-zero exit codes count as failures even when the tool did not flag an error; context-mode reports them in the text. */
@@ -207,7 +243,7 @@ function extractEditPairHashes(input: Record<string, unknown>): EditPairHash[] |
 }
 
 /** `failed` is undefined when the host did not say whether the call failed; the attempt is then `unreported`. */
-export function makeAttempt(tool: string, input: Record<string, unknown>, content: ReadonlyArray<{ type: string; text?: string }>, failed: boolean | undefined, options?: MakeAttemptOptions): Attempt {
+export function makeAttempt(tool: string, input: Record<string, unknown>, content: ReadonlyArray<ResultContentPart>, failed: boolean | undefined, options?: MakeAttemptOptions): Attempt {
   const view = commandOf(tool, input);
   const command = view?.command;
   const readOnlyCommand = view !== undefined && view.shell && isReadOnlyCommand(view.command);
@@ -215,6 +251,9 @@ export function makeAttempt(tool: string, input: Record<string, unknown>, conten
     : typeof input.path === "string" ? `${tool} ${input.path}`
     : JSON.stringify(input);
   const text = resultText(content).trim();
+  const images = imageDigests(content);
+  const outputHash = createHash("sha1").update(normaliseOutput(text));
+  for (const digest of images) outputHash.update("\0img:").update(digest);
   const change = EDIT_TOOLS.has(tool) ? redactedChange(tool, input) : undefined;
   const rawTarget = options?.targetPath ?? (EDIT_TOOLS.has(tool) && typeof input.path === "string" ? input.path : undefined);
   const targetPath = rawTarget && rawTarget.trim() ? normaliseTargetPath(rawTarget, options?.cwd) : undefined;
@@ -225,7 +264,7 @@ export function makeAttempt(tool: string, input: Record<string, unknown>, conten
   return {
     tool,
     key: createHash("sha1").update(tool).update("\0").update(JSON.stringify(input)).digest("hex"),
-    outputKey: createHash("sha1").update(normaliseOutput(text)).digest("hex"),
+    outputKey: outputHash.digest("hex"),
     call: redact(head(call, CALL_LIMIT)),
     failed: failed === true,
     ...(failed === undefined ? { unreported: true as const } : {}),

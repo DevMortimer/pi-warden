@@ -8,6 +8,22 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.1
+
+### Fixed
+
+- `warden_remember` no longer rejects explicit lesson calls containing uppercase labels like `MODEL:` or `STATUS:`, preserves abbreviations (`e.g.`, `i.e.`, `vs.`), dotfiles, and up to two concise sentences within the 160-character cap without silent half-sentence truncation, and refuses three or more sentences with an explicit count message. (#245)
+- `makeAttempt` folds SHA-256 digests of tool-result image blocks into `outputKey` so re-reading an updated screenshot at the same path no longer triggers false `repeat` or `stuck` warnings while identical image re-reads still match. (#245)
+- `writeUserConfig` and `setUserSetting` refuse to overwrite an existing malformed `config.json` (keeping `loadConfig` fail-open at runtime), and pressing `q` while editing a text draft in `ConfigPanel` appends `q` instead of closing the panel. (#245)
+- `steerOutcome` tracks `cause` and `prose` outcomes in `steer-stats.json`, and `/warden improve` writes `pi-warden.md.bak-<timestamp>` backups under `<agent dir>/pi-warden/backups/<project hash>/` instead of leaving untracked backup files in the repository root. (#245)
+
+## 2.21.0
+
+### Added
+
+- Opt-in interactive `/warden status menu` (overview of protection, session activity, and full diagnostic browser) and `/warden status full` (direct 5-section diagnostic picker) with keyboard navigation, single-`Esc` exit from `status full`, `ctx.signal` cancellation, and lazy one-time Warden-S1 discovery hint consumption when `Diagnostics` opens; plain `/warden status` keeps its single scrollback diagnostic report unchanged. (#240)
+- `ConfigPanel` aligns key and value columns across top-level and nested settings, highlights the selected key in accent color, moves the mode label into the header, and shows a `· N unsaved` warning badge when edits are staged. (#240)
+
 ## 2.20.2
 
 ### Fixed

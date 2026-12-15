@@ -1843,6 +1843,31 @@ export function loadConfig(options: LoadOptions = {}): WardenConfig {
   return applyProjectOverrides(config, project);
 }
 
+/**
+ * Reads an existing user config file strictly before mutating it: ENOENT returns `{}`, while malformed JSON or a
+ * non-object root throws so write paths never silently overwrite a file with a syntax typo.
+ */
+function readExistingUserConfig(path: string): Json {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Refusing to overwrite ${path}: invalid JSON (${detail}). Fix or remove the file before saving.`);
+  }
+  if (!isObject(parsed)) {
+    throw new Error(`Refusing to overwrite ${path}: top-level JSON value must be an object. Fix or remove the file before saving.`);
+  }
+  return parsed;
+}
+
 /** Reads only the user file, for editing and persisting consent. */
 export function readUserConfig(dirs: HostDirs = defaultHostDirs()): Json {
   return readJson(userConfigPath(dirs)) ?? {};
@@ -1850,13 +1875,17 @@ export function readUserConfig(dirs: HostDirs = defaultHostDirs()): Json {
 
 export function writeUserConfig(raw: Json, dirs: HostDirs = defaultHostDirs()): string {
   const path = userConfigPath(dirs);
+  readExistingUserConfig(path);
   writeFileAtomicSync(path, `${JSON.stringify(raw, null, 2)}\n`);
   return path;
 }
 
 /** Persists one top-level user setting without disturbing the rest of the file. */
 export function setUserSetting(key: "typesafe" | "enabled" | "mode", value: boolean | WardenMode, dirs: HostDirs = defaultHostDirs()): string {
-  return writeUserConfig({ ...readUserConfig(dirs), [key]: value }, dirs);
+  const path = userConfigPath(dirs);
+  const current = readExistingUserConfig(path);
+  writeFileAtomicSync(path, `${JSON.stringify({ ...current, [key]: value }, null, 2)}\n`);
+  return path;
 }
 
 export function setNestedValue(obj: Record<string, unknown>, path: string, value: unknown): Record<string, unknown> {

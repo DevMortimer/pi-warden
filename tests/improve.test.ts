@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
+import type { HostDirs } from "../src/host-dirs.js";
 import {
-  backupRulesFile, computeCounts, countLines, countRepeatedRequests, countRepeats, formatCounts, formatDiff, formatEmpty,
+  backupPathFor, backupRulesFile, computeCounts, countLines, countRepeatedRequests, countRepeats, formatCounts, formatDiff, formatEmpty,
   formatHeld, formatScan, formatUnknownRules, gatherSessions, IMPROVE_MAX_DAYS, IMPROVE_DEFAULT_DAYS, improveRequest,
   measuredCitations, parseImproveArgs, QuietWindow, readSession, ruleNames, summariseRulesChange, QUIET_MAX_MS,
 } from "../src/improve.js";
@@ -330,18 +331,25 @@ test("diff: the screen shows only the lines the model changed", () => {
 
 // ── the backup before the turn ──────────────────────────────────────────────
 
-test("backup: the rules file is copied beside itself before the turn, and the file itself is left for the model", async () => {
-  const file = join(await mkdtemp(join(dir, "backup-")), "pi-warden.md");
+test("backup: the rules file is copied into pi-warden's data folder before the turn, keeping the project root clean", async () => {
+  const project = await mkdtemp(join(dir, "backup-"));
+  const otherProject = await mkdtemp(join(dir, "backup-other-"));
+  const dirs: HostDirs = { agentDir: await mkdtemp(join(dir, "agent-")), configDirName: ".pi" };
+  const file = join(project, "pi-warden.md");
   await writeFile(file, RULES);
-  const first = await backupRulesFile(file, RULES, NOW);
+  const first = await backupRulesFile(file, RULES, NOW, dirs);
   assert.ok(first.path, "a backup path is returned");
-  assert.match(first.path, /\.bak-2026-01-05T00-00-00-000Z$/);
+  assert.equal(first.path, backupPathFor(file, NOW, dirs));
+  assert.ok(first.path.startsWith(join(dirs.agentDir, "pi-warden", "backups") + "/"), `backup lands in data folder: ${first.path}`);
+  assert.match(first.path, /\/pi-warden\.md\.bak-2026-01-05T00-00-00-000Z$/);
   assert.equal(await readFile(first.path, "utf8"), RULES, "the backup holds the file as it was");
   assert.equal(await readFile(file, "utf8"), RULES, "the pass does not write the rules file; the model does");
-  const second = await backupRulesFile(file, RULES, NOW + 1000);
+  const second = await backupRulesFile(file, RULES, NOW + 1000, dirs);
   assert.ok(second.path && second.path !== first.path, "a second run takes its own timestamped backup");
-  const names = await readdir(join(file, ".."));
-  assert.equal(names.length, 3, "the file and the two backups, and nothing else");
+  assert.equal(dirname(second.path), dirname(first.path), "backups for the same project share one directory");
+  assert.notEqual(dirname(backupPathFor(join(otherProject, "pi-warden.md"), NOW, dirs)), dirname(first.path), "different projects use separate backup directories");
+  assert.deepEqual(await readdir(project), ["pi-warden.md"], "project root stays free of untracked .bak-* files");
+  assert.equal((await readdir(dirname(first.path))).length, 2, "both backups exist in pi-warden's backup directory");
 });
 
 // ── the quiet window ────────────────────────────────────────────────────────

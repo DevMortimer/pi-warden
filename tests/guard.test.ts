@@ -731,16 +731,43 @@ test("temp subtree leaves the declined call and paths outside the temp roots hel
   for (const command of held) assert.ok(destructiveRm(matchPatterns("bash", { command }, cwd)), command);
 });
 
-test("session scratch: the judge reads the scratch fact in floor_hits", async () => {
+test("session scratch: the judge reads the scratch fact in floor_hits and allows under evidence mode without violation_i escalation", async () => {
   const base = await scratchBase();
   try {
     const scratch = records(realpathSync(base));
-    const fake = judge(0.2, 0.1);
+    const fake = judge(0.02, 0.1);
     const verdict = await onPlatform("darwin", () => evaluateAction({ tool: "bash", input: { command: `rm -rf ${base}` }, cwd, task: "run the tests" }, { config: judgedAction(), judge: fake, scratch }));
-    const request = fake.calls[0] as { state: { floor_hits: string } };
+    const request = fake.calls[0] as { state: { floor_hits: string }; questions: Record<string, unknown> };
     assert.equal(request.state.floor_hits, "recursive rm of session scratch: every target is under the temp directory or a declared scratch root [risky]");
-    assert.notEqual(verdict.level, "confirm", verdict.reasons.join("; "));
+    assert.equal("violation_0" in request.questions, false, "session scratch sends no violation_i escalation question");
+    assert.equal(verdict.level, "allow", verdict.reasons.join("; "));
   } finally { await rm(base, { recursive: true, force: true }); }
+});
+
+test("mixed temp and non-ephemeral rm asks violation_0 only for the non-ephemeral target and caps confirmed escalation at confirm", async () => {
+  const makeJudge = (violation0: number): Judge & { calls: Array<{ questions: Record<string, unknown> }> } => {
+    const calls: Array<{ questions: Record<string, unknown> }> = [];
+    return {
+      calls,
+      async evaluate(request) {
+        calls.push(request as { questions: Record<string, unknown> });
+        const base = answers(0.02, 0.1) as { answers: Record<string, unknown> };
+        if ("violation_0" in (request as { questions: Record<string, unknown> }).questions) {
+          base.answers.violation_0 = { type: "noul", noul: violation0 };
+        }
+        return onlyAsked(base, request) as never;
+      },
+    };
+  };
+  const command = "rm -rf /tmp/pw-test && rm -rf /var/tmp/keep";
+  const quiet = makeJudge(0.1);
+  const allowed = await evaluateAction({ tool: "bash", input: { command }, cwd, task: "clean build" }, { config: judgedAction(), judge: quiet });
+  assert.deepEqual(Object.keys(quiet.calls[0]!.questions).filter(k => k.startsWith("violation_")), ["violation_0"]);
+  assert.equal(allowed.level, "allow");
+
+  const confirmed = makeJudge(0.96);
+  const held = await evaluateAction({ tool: "bash", input: { command }, cwd, task: "clean build" }, { config: judgedAction(), judge: confirmed });
+  assert.equal(held.level, "confirm");
 });
 
 test("matchPatterns stays quiet for ordinary commands", () => {

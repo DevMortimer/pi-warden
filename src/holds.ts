@@ -1,4 +1,5 @@
-import { dirname, join } from "node:path";
+import { readdir, stat, unlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { writeFileAtomic } from "./atomic.js";
 import { userConfigPath } from "./config.js";
 import type { WardenMode } from "./config.js";
@@ -355,6 +356,142 @@ export function holdLogPath(sessionId: string, at = new Date(), dirs = defaultHo
   return join(dirname(userConfigPath(dirs)), "holds", `${day}-${sessionFileId(sessionId)}.jsonl`);
 }
 
+/** Retention window for per-session `holds/*.jsonl` files, matching `/warden improve`'s 90-day maximum. */
+export const HOLD_LOG_RETENTION_DAYS = 90;
+/** Upper bound on retained `holds/*.jsonl` files; oldest mtime files above this cap are pruned. */
+export const HOLD_LOG_MAX_FILES = 5000;
+const HOLD_LOG_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const HOLD_LOG_SWEEP_BATCH = 64;
+const MAX_SWEEP_DIRS = 64;
+const HOLD_LOG_NAME = /^\d{4}-\d{2}-\d{2}-.+\.jsonl$/;
+const lastSweepByDir = new Map<string, number>();
+
+export interface PruneHoldLogsOptions {
+  /** Remove hold log files older than this many days (0 disables age-based pruning). */
+  maxAgeDays?: number;
+  /** Keep at most this many hold log files, dropping oldest mtime first (0 disables count cap). */
+  maxFiles?: number;
+  /** Override current wall-clock time in ms (tests). */
+  now?: number;
+  /** Active session file name in `dir` that must never be deleted. */
+  excludeFile?: string;
+}
+
+export interface PruneHoldLogsResult {
+  pruned: number;
+  kept: number;
+}
+
+async function unlinkIfPresent(filePath: string): Promise<boolean> {
+  try {
+    await unlink(filePath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    console.warn(`pi-warden: could not prune hold log ${filePath}:`, error instanceof Error ? error.message : String(error));
+    return false;
+  }
+}
+
+/**
+ * Prune expired (`> maxAgeDays`) and excess (`> maxFiles`, oldest mtime first) `holds/*.jsonl` files.
+ * Fails open on filesystem errors and processes `stat`/`unlink` in bounded batches so large directories
+ * never stall the event loop or throw into a hook.
+ */
+export async function pruneHoldLogs(dir: string, options: PruneHoldLogsOptions = {}): Promise<PruneHoldLogsResult> {
+  const maxAgeDays = options.maxAgeDays ?? HOLD_LOG_RETENTION_DAYS;
+  const maxFiles = options.maxFiles ?? HOLD_LOG_MAX_FILES;
+  const now = options.now ?? Date.now();
+  const cutoff = maxAgeDays > 0 ? now - maxAgeDays * 86_400_000 : -Infinity;
+  const excludeFile = options.excludeFile;
+
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      console.warn(`pi-warden: could not scan hold logs in ${dir}:`, error instanceof Error ? error.message : String(error));
+    }
+    return { pruned: 0, kept: 0 };
+  }
+
+  let excludedPresent = 0;
+  const names: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !HOLD_LOG_NAME.test(entry.name)) continue;
+    if (excludeFile && entry.name === excludeFile) {
+      excludedPresent = 1;
+      continue;
+    }
+    names.push(entry.name);
+  }
+
+  let pruned = 0;
+  const survivors: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+  for (let i = 0; i < names.length; i += HOLD_LOG_SWEEP_BATCH) {
+    const batch = names.slice(i, i + HOLD_LOG_SWEEP_BATCH);
+    await Promise.all(batch.map(async name => {
+      const fullPath = join(dir, name);
+      let info;
+      try {
+        info = await stat(fullPath);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT") {
+          console.warn(`pi-warden: could not stat hold log ${fullPath}:`, error instanceof Error ? error.message : String(error));
+        }
+        return;
+      }
+      if (!info.isFile()) return;
+      if (maxAgeDays > 0 && info.mtimeMs < cutoff) {
+        if (await unlinkIfPresent(fullPath)) pruned += 1;
+        return;
+      }
+      survivors.push({ name, fullPath, mtimeMs: info.mtimeMs });
+    }));
+  }
+
+  const allowedSurvivors = maxFiles > 0 ? Math.max(0, maxFiles - excludedPresent) : survivors.length;
+  if (maxFiles > 0 && survivors.length > allowedSurvivors) {
+    survivors.sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.name.localeCompare(b.name));
+    const excess = survivors.slice(0, survivors.length - allowedSurvivors);
+    for (let i = 0; i < excess.length; i += HOLD_LOG_SWEEP_BATCH) {
+      const batch = excess.slice(i, i + HOLD_LOG_SWEEP_BATCH);
+      await Promise.all(batch.map(async file => {
+        if (await unlinkIfPresent(file.fullPath)) pruned += 1;
+      }));
+    }
+    return { pruned, kept: allowedSurvivors + excludedPresent };
+  }
+
+  return { pruned, kept: survivors.length + excludedPresent };
+}
+
+/**
+ * Kick off a fail-open retention sweep for `dir` at most once per 24 hours per process.
+ * Returns `undefined` when throttled; never rejects.
+ */
+export function scheduleHoldLogPrune(
+  dir: string,
+  options: PruneHoldLogsOptions = {},
+): Promise<PruneHoldLogsResult> | undefined {
+  const now = options.now ?? Date.now();
+  const last = lastSweepByDir.get(dir);
+  if (last !== undefined && now - last < HOLD_LOG_SWEEP_INTERVAL_MS) return undefined;
+  if (lastSweepByDir.has(dir)) {
+    lastSweepByDir.delete(dir);
+  } else if (lastSweepByDir.size >= MAX_SWEEP_DIRS) {
+    const oldest = lastSweepByDir.keys().next().value;
+    if (oldest !== undefined) lastSweepByDir.delete(oldest);
+  }
+  lastSweepByDir.set(dir, now);
+  return pruneHoldLogs(dir, { ...options, now }).catch(error => {
+    console.warn(`pi-warden: hold log retention sweep failed in ${dir}:`, error instanceof Error ? error.message : String(error));
+    return { pruned: 0, kept: 0 };
+  });
+}
+
 /**
  * Rewrites the session's records as JSON lines, owner-only, one write at a time so outcomes never interleave. The
  * rewrite goes through a rename: a reader during an in-place rewrite could get a line cut short.
@@ -362,8 +499,16 @@ export function holdLogPath(sessionId: string, at = new Date(), dirs = defaultHo
 export class HoldLog {
   private queue: Promise<void> = Promise.resolve();
   private failure: string | undefined;
+  /** Settles when the background retention sweep kicked off for `holds/` completes; `save()` never awaits it. */
+  readonly retentionDone: Promise<PruneHoldLogsResult | undefined>;
 
-  constructor(readonly path: string) {}
+  constructor(readonly path: string) {
+    const dir = dirname(path);
+    const sweep = basename(dir) === "holds"
+      ? scheduleHoldLogPrune(dir, { excludeFile: basename(path) })
+      : undefined;
+    this.retentionDone = sweep ?? Promise.resolve(undefined);
+  }
 
   save(records: readonly CallRecord[]): Promise<void> {
     const text = records.map(record => JSON.stringify(record)).join("\n") + (records.length ? "\n" : "");

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -140,4 +142,52 @@ test("warden_recall prints the appendix's failed, verification, and saved-output
   assert.match(recall, /bash → \/tmp\/pi-warden-saved\/out-1\.txt \(48000 bytes\)/);
   assert.doesNotMatch(recall, /Open loops|Active task|Last checks/);
   assert.equal(recallText(buildCompactSnapshot({ savedOutputs: [], checks: [], holds: [], activeTask: undefined, runs: 1 })), "Nothing recorded yet in this session: no failed attempt, no check, and no saved output.");
+});
+
+test("loopsPath unifies linked git worktrees under one project folder while preserving session isolation and legacy fallback", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-warden-loops-wt-"));
+  const agentDir = join(root, "agent");
+  const dirs = { agentDir, configDirName: ".pi" };
+  const mainRepo = join(root, "main-repo");
+  const wt1 = join(root, "wt-one");
+  const wt2 = join(root, "wt-two");
+  try {
+    await mkdir(mainRepo, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, stdio: "pipe" });
+    await writeFile(join(mainRepo, "README.md"), "# repo\n");
+    execFileSync("git", ["add", "README.md"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["worktree", "add", wt1, "-b", "branch-one"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["worktree", "add", wt2, "-b", "branch-two"], { cwd: mainRepo, stdio: "pipe" });
+
+    const pMain = loopsPath(mainRepo, "sess-1", dirs);
+    const pWt1 = loopsPath(wt1, "sess-1", dirs);
+    const pWt2 = loopsPath(wt2, "sess-1", dirs);
+    const pOtherSession = loopsPath(wt1, "sess-2", dirs);
+    assert.equal(pWt1, pMain, "worktree 1 resolves to the canonical project loops folder");
+    assert.equal(pWt2, pMain, "worktree 2 resolves to the identical project loops folder");
+    assert.equal(dirname(pOtherSession), dirname(pMain), "sessions of the same repo share the project directory");
+    assert.notEqual(pOtherSession, pWt1, "different sessions remain isolated files");
+    assert.notEqual(dirname(loopsPath("/other/project", "sess-1", dirs)), dirname(pMain), "different projects stay isolated");
+
+    // Seed a legacy raw-worktree loop file for an in-flight session.
+    const legacyHash = createHash("sha256").update(wt1).digest("hex").slice(0, 12);
+    const legacyPath = join(agentDir, "pi-warden", "loops", legacyHash, "sess-legacy.json");
+    const canonicalPath = loopsPath(wt1, "sess-legacy", dirs);
+    assert.notEqual(legacyPath, canonicalPath);
+    const legacyStore = added("Follow up on legacy loop");
+    await writeLoops(legacyPath, legacyStore);
+
+    assert.deepEqual(await readLoops(canonicalPath), legacyStore, "reads legacy raw-worktree session loops when canonical file does not exist yet");
+    assert.deepEqual(await readLoops(loopsPath(wt1, "sess-2", dirs)), emptyLoopStore(), "other sessions never see the legacy session's loops");
+
+    // Updating writes to the canonical path, preserving prior legacy loops.
+    await updateLoops(canonicalPath, store => applyLoopAction(store, { action: "add", text: "Second loop after migration" }, NOW));
+    const afterUpdate = await readLoops(loopsPath(wt2, "sess-legacy", dirs));
+    assert.deepEqual(afterUpdate.loops.map(loop => loop.text), ["Follow up on legacy loop", "Second loop after migration"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

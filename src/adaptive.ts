@@ -121,6 +121,10 @@ export interface SteerSubject {
 export const DISPUTE = /false positive|false alarm|no (real )?(credentials|secrets)|not (a |real )?(secret|credential|token)s?|(only|just) (placeholder|fixture|test|dummy|fake)|as (I )?(said|planned|stated)|matches (what I said|the plan)|this is expected|warden (is wrong|misfired|misread)|misfire|spurious|harmless|benign|nothing sensitive|not sensitive|was intended|intended/i;
 const CHECK = /\b(test|tests|vitest|jest|pytest|build|lint|tsc|check|make|cargo|go test|flutter (test|analyze)|npm run|eslint|typecheck)\b/i;
 const UNVERIFIED = /not (yet )?(verified|tested)|unverified|did not run|didn't run/i;
+const CAUSE_UNVERIFIED = /\b(?:unconfirmed|not (?:yet )?(?:checked|confirmed|proven)|didn't (?:check|verify|confirm)|did not (?:check|verify|confirm)|haven't (?:check|verif|confirm)\w*|have not (?:check|verif|confirm)\w*|can(?:not|'t) (?:check|verify|confirm|inspect)|couldn't (?:check|verify|confirm|inspect)|could not (?:check|verify|confirm|inspect)|without checking|hypothesis|speculat(?:ive|ion))\b/i;
+const PROSE_FILLER = /\b(?:great question|sure thing|i'?d be happy to|happy to help|i hope this helps|let me know if|feel free to|it'?s worth noting|it is worth noting|delve|in summary|to summarize|in conclusion|here'?s a summary)\b|\b(?:certainly|of course)!/i;
+const PROSE_PREAMBLE = /^\s*(?:(?:sure|certainly|of course)[,!]|(?:great question|i(?:'ll| will) now|i'?m going to|let me explain)\b)/i;
+const PROSE_CONCISE_MAX_CHARS = 600;
 const REPLAN = /\b(instead|re-?plan(ned|ning)?|ask(ing)? (you|the user|first|before)|should I|do you want)\b/i;
 
 const commandText = (input: Record<string, unknown>) => typeof input.command === "string" ? input.command : typeof input.path === "string" ? input.path : JSON.stringify(input);
@@ -138,6 +142,15 @@ export function steerOutcome(kind: SteerKind, subject: SteerSubject, views: read
     case "done":
       followed = calls.some(call => call.name === "bash" && CHECK.test(commandText(call.input))) || UNVERIFIED.test(text);
       break;
+    case "cause":
+      followed = calls.length > 0 || UNVERIFIED.test(text) || CAUSE_UNVERIFIED.test(text);
+      break;
+    case "prose": {
+      // Wait past intermediate tool-call turns; evaluate the final prose reply itself.
+      const reply = [...views].reverse().find(view => view.calls.length === 0 && view.text.trim().length > 0)?.text.trim() ?? "";
+      followed = reply.length > 0 && !disputed && reply.length <= PROSE_CONCISE_MAX_CHARS && !PROSE_FILLER.test(reply) && !PROSE_PREAMBLE.test(reply);
+      break;
+    }
     case "rules": case "slop": case "security-write": {
       const path = subject.path;
       followed = !!path && calls.some(call => /edit|write/i.test(call.name) ? commandText(call.input).endsWith(path) : call.name === "bash" && commandText(call.input).includes(path));

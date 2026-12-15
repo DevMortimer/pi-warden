@@ -208,3 +208,45 @@ test("evaluateStuck sends the evidence the config asks for", async () => {
     if (expected) assert.equal((requests[0]!.state.evidence as StuckEvidence).digest.failed_runs, 3);
   }
 });
+
+test("makeAttempt hashes image payloads so updated screenshots do not fire repeat/stuck while identical images still match", async () => {
+  const placeholder = { type: "text", text: "Read image file [image/png]" };
+  const shotA = makeAttempt("read", { path: "step.png" }, [placeholder, { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB", mimeType: "image/png" }], false);
+  const shotB = makeAttempt("read", { path: "step.png" }, [placeholder, { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAC", mimeType: "image/png" }], false);
+  const shotC = makeAttempt("read", { path: "step.png" }, [placeholder, { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAMAAAAD", mimeType: "image/png" }], false);
+  const shotAAgain = makeAttempt("read", { path: "step.png" }, [placeholder, { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB", mimeType: "image/png" }], false);
+
+  assert.equal(shotA.key, shotB.key, "same tool and path share a call key");
+  assert.notEqual(shotA.outputKey, shotB.outputKey, "updated screenshot bytes produce a distinct outputKey");
+  assert.equal(shotA.outputKey, shotAAgain.outputKey, "identical screenshot bytes produce the same outputKey");
+
+  // Re-reading an updated screenshot across UI fixes must not trigger quickRepeat or successRepeat stuck steers.
+  const updated = new AttemptWindow(12);
+  const cfg = defaultConfig().stuck;
+  updated.push(shotA);
+  assert.equal(updated.quickRepeat(), undefined);
+  updated.push(shotB);
+  assert.equal(updated.quickRepeat(), undefined, "updated image is not a quick repeat");
+  updated.push(shotC);
+  assert.equal(updated.quickRepeat(), undefined);
+  assert.equal(updated.successRepeats(), 1);
+  assert.equal((await evaluateStuck(updated, "verify UI layout", { config: cfg, timeoutMs: 1000 })).stuck, false);
+
+  // Re-reading an unchanged screenshot still detects both quickRepeat (2nd call) and successRepeat (3rd call).
+  const unchanged = new AttemptWindow(12);
+  unchanged.push(shotA);
+  unchanged.push(shotAAgain);
+  assert.ok(unchanged.quickRepeat(), "unchanged image triggers quickRepeat on 2nd read");
+  unchanged.push(makeAttempt("read", { path: "step.png" }, [placeholder, { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB", mimeType: "image/png" }], false));
+  assert.equal(unchanged.successRepeats(), 3);
+  const verdict = await evaluateStuck(unchanged, "verify UI layout", { config: cfg, timeoutMs: 1000 });
+  assert.equal(verdict.stuck, true);
+  assert.equal(verdict.successRepeat, true);
+
+  // Anthropic source.data and mimeType changes are also hashed.
+  const webp = makeAttempt("read", { path: "step.webp" }, [{ type: "image", source: { type: "base64", media_type: "image/webp", data: "UklGRh4AAABXRUJQ" } }], false);
+  const jpeg = makeAttempt("read", { path: "step.webp" }, [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: "UklGRh4AAABXRUJQ" } }], false);
+  const webpChanged = makeAttempt("read", { path: "step.webp" }, [{ type: "image", source: { type: "base64", media_type: "image/webp", data: "UklGRiAAAABXRUJQ" } }], false);
+  assert.notEqual(webp.outputKey, jpeg.outputKey, "different media_type produces a distinct outputKey");
+  assert.notEqual(webp.outputKey, webpChanged.outputKey, "different source.data produces a distinct outputKey");
+});

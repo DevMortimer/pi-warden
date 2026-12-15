@@ -143,6 +143,154 @@ export function formatNotices(stats: { steers: number; steersSkipped: number; st
   return `Notices shown: ${stats.steers} (${counts.map(([guard, count]) => `${guard} ${count}`).join(", ")}${extra})${skipped}.`;
 }
 
+const STATUS_SECTION_NAMES = ["Protection", "Session activity", "Thresholds and context", "Holds and rules", "Diagnostics"] as const;
+type StatusSectionName = (typeof STATUS_SECTION_NAMES)[number];
+
+interface StatusSnapshot {
+  enabled: boolean;
+  mode: string;
+  tools: string;
+  guards: string;
+  judgments: string;
+  daemon: string | undefined;
+  build: string;
+  inspected: number;
+  judged: number;
+  warned: number;
+  held: number;
+  errors: number;
+  sessionGroups: string[];
+  requests: string;
+  guardNoticesNote: string;
+  notices: string;
+  steerCounts: string;
+  thresholdGroups: string[];
+  curator: string;
+  ledger: string;
+  compaction: string;
+  filterLedger: string | undefined;
+  learning: string | undefined;
+  holds: string;
+  lifetime: string;
+  rules: string;
+  arming: string | undefined;
+  taint: string | undefined;
+  quiet: string | undefined;
+  notify: string;
+  configPath: string;
+  warnings: string | undefined;
+  last: string;
+  trace: string;
+}
+
+function isStatusSectionName(value: string): value is StatusSectionName {
+  return (STATUS_SECTION_NAMES as readonly string[]).includes(value);
+}
+
+function formatPlainStatus(s: StatusSnapshot, hint?: string): string {
+  return [
+    `pi-warden: ${s.enabled ? `guarding ${s.tools} (${s.guards})` : "off"}; mode ${s.mode}; ${s.judgments}`,
+    ...(s.daemon ? [s.daemon] : []),
+    s.build,
+    `Session: ${s.sessionGroups.join(", ")}; ${s.requests} ${s.guardNoticesNote}`,
+    s.notices,
+    s.steerCounts,
+    `Thresholds: ${s.thresholdGroups.join("; ")}.`,
+    s.curator,
+    s.ledger,
+    s.compaction,
+    ...(s.filterLedger ? [s.filterLedger] : []),
+    ...(s.learning ? [s.learning] : []),
+    s.holds,
+    s.lifetime,
+    s.rules,
+    ...(s.arming ? [s.arming] : []),
+    ...(s.taint ? [s.taint] : []),
+    ...(s.quiet ? [s.quiet] : []),
+    s.notify,
+    s.configPath,
+    ...(s.warnings ? [s.warnings] : []),
+    s.last,
+    s.trace,
+    ...(hint ? [hint] : []),
+  ].join(" ");
+}
+
+function formatProtectionOverview(s: StatusSnapshot): string {
+  return [
+    s.enabled ? `Guarding: ${s.tools}` : "Protection is off",
+    ...(s.enabled ? [`Checks: ${s.guards || "none"}`] : []),
+    s.judgments,
+    ...(s.daemon ? [s.daemon] : []),
+    ...(s.quiet ? [s.quiet] : []),
+    ...(s.warnings ? [s.warnings] : []),
+  ].join("\n");
+}
+
+function formatSessionOverview(s: StatusSnapshot): string {
+  return [
+    `${s.judged} judged · ${s.warned} warned · ${s.held} held · ${s.errors} TypeSafe error${s.errors === 1 ? "" : "s"}`,
+    s.holds,
+    s.lifetime,
+  ].join("\n");
+}
+
+function statusSectionRows(s: StatusSnapshot, section: StatusSectionName, hint?: string): string[] {
+  switch (section) {
+    case "Protection":
+      return [
+        `pi-warden: ${s.enabled ? `guarding ${s.tools}` : "off"} · mode ${s.mode}`,
+        ...(s.enabled ? [`Checks: ${s.guards || "none"}`] : []),
+        s.judgments,
+        ...(s.daemon ? [s.daemon] : []),
+      ];
+    case "Session activity":
+      return [
+        `Session: ${s.sessionGroups[0]}`,
+        ...s.sessionGroups.slice(1, -1),
+        `${s.sessionGroups.at(-1)}; ${s.requests}`,
+        s.guardNoticesNote,
+        s.notices,
+        s.steerCounts,
+      ];
+    case "Thresholds and context":
+      return [
+        `Thresholds: ${s.thresholdGroups[0]}`,
+        ...s.thresholdGroups.slice(1),
+        s.curator,
+        s.ledger,
+        s.compaction,
+        ...(s.filterLedger ? [s.filterLedger] : []),
+        ...(s.learning ? [s.learning] : []),
+      ];
+    case "Holds and rules":
+      return [
+        s.holds,
+        s.lifetime,
+        s.rules,
+        ...(s.arming ? [s.arming] : []),
+        ...(s.taint ? [s.taint] : []),
+        ...(s.quiet ? [s.quiet] : []),
+      ];
+    case "Diagnostics":
+      return [
+        s.build,
+        s.notify,
+        s.configPath,
+        ...(s.warnings ? [s.warnings] : []),
+        s.last,
+        s.trace,
+        ...(hint ? [hint] : []),
+      ];
+  }
+}
+
+function formatStatusDetail(section: string, row: string): string {
+  // Split long clause-delimited rows across lines so ui.select titles remain readable in narrow terminals.
+  const lines = row.length <= 72 ? [row] : row.split(/(?<=[.;])\s+/).filter(Boolean);
+  return `${section}\n\n${lines.join("\n")}`;
+}
+
 function latestUserPrompt(ctx: ExtensionContext): string | undefined {
   const entries = ctx.sessionManager.getBranch();
   for (let index = entries.length - 1; index >= 0; index--) {
@@ -4000,6 +4148,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     description: "pi-warden status, active rules, config (set/get/editor), TypeSafe consent, the local Warden-S1 model (status/download/remove), mode, trace panel, recommend, standing preferences, improve, open loops, and a synthetic guard test",
     getArgumentCompletions(prefix) {
       const matches: Array<{ value: string; label: string; description?: string }> = actions.filter(action => action.startsWith(prefix)).map(action => ({ value: action, label: action }));
+      if ("status menu".startsWith(prefix)) matches.push({ value: "status menu", label: "status menu", description: "interactive status overview and diagnostic browser" });
+      if ("status full".startsWith(prefix)) matches.push({ value: "status full", label: "status full", description: "browse the full diagnostic report by section" });
       // `rules check`, `rules audit`, `rules calibrate`, and `rules tune` are two-word actions: `rules` on its own stays the local list.
       if ("rules check".startsWith(prefix)) matches.push({ value: "rules check", label: "rules check", description: "which of the active rules the guard cannot judge well" });
       if ("rules audit".startsWith(prefix)) matches.push({ value: "rules audit", label: "rules audit", description: "judge existing files against the project rules as if they had just been written" });
@@ -4023,6 +4173,17 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       try {
         const config = configFor(ctx);
         if (action === "status") {
+          // Capture session context synchronously before any await so a session switch never hits a stale ctx getter.
+          const initialUi = liveUi(ctx);
+          const hasUI = initialUi !== undefined;
+          const cwd = ctx.cwd;
+          const trusted = ctx.isProjectTrusted();
+          const sessionId = sessionIdFor(ctx);
+          const signal = ctx.signal;
+          const statusView = argument === "menu" || argument === "full" ? argument : "plain";
+          const interactive = statusView !== "plain" && typeof initialUi?.select === "function";
+          if (interactive && signal?.aborted) return;
+
           // A refused backend has no key to describe; the refusal itself is the status line.
           const backend = config.typesafeBackend;
           const auth = config.backendRefusal !== undefined || backend === undefined ? undefined : describeAuth(authState({ backend: toCloudBackendSpec(backend) }));
@@ -4037,45 +4198,144 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
               ? `judgments are off: the local Warden-S1 model is ${modelDownload ? "downloading" : local?.status.installed && local.status.diagnostic ? `not ready (${local.status.diagnostic})` : "not downloaded (run /warden model download)"}`
               : `TypeSafe judgments ${source ? `consented via ${source}` : "not consented (run /warden enable)"}${config.backendRefusal !== undefined || backend === undefined || backend === "typesafe" || backend === "cloud" ? "" : ` (${describeBackend(backend)})`}; ${config.backendRefusal !== undefined ? `judgments are off: typesafeBackend refused: ${config.backendRefusal}` : auth?.text ?? ""}`;
           const guards = [config.action.enabled && "action", config.taint.enabled && "taint", config.stuck.enabled && "stuck", config.done.enabled && "done-check", config.cause.enabled && "cause-check", config.slop.enabled && "slop", config.slop.enabled && config.slop.prose.enabled && `prose (${config.slop.prose.audience})`, config.security.enabled && "security", config.rules.enabled && "rules", config.context.enabled && "context", config.runaway.enabled && "runaway", config.subagent.enabled && "subagent triage", config.notify.enabled && "desktop notifications"].filter(Boolean).join(", ");
-          const ls = await holdStats(ctx.cwd, dirs);
-          const lifetimeLine = ls.labeled === 0
+          const ls = await holdStats(cwd, dirs);
+          const lifetime = ls.labeled === 0
             ? `Lifetime here: ${ls.held} hold${ls.held === 1 ? "" : "s"}, not yet measurable (${ls.allowed} allowed).`
             : `Lifetime here: ${ls.held} hold${ls.held === 1 ? "" : "s"}, ${ls.labeled} labeled, ${ls.declined + ls.replanned} stood (${ls.declined + ls.replanned}/${ls.labeled}), ${ls.abandoned} abandoned, ${ls.allowed} allowed (${ls.accepted} accepted, ${ls.regretted} regretted).`;
-          const off = judgmentsOffReason(config);
-          const hint = off === "no_consent" || off === "no_key" ? maybeConsumeWardenS1Hint(config) : undefined;
           const info = wardenBuild();
-          report([
-            `pi-warden: ${config.enabled ? `guarding ${config.action.tools.join(", ")} (${guards})` : "off"}; mode ${activeMode(config, ctx.hasUI)}; ${judgments}`,
-            ...(localActive ? [await daemonLine(local.mock ? undefined : local.status.runtime)] : []),
-            `Build: pi-warden ${info.version}${info.commit ? ` (${info.commit})` : ""}; ${info.builtAt ? `dist/extension.js built ${info.builtAt}` : "dist/extension.js not built"}; pi-typesafe ${info.typesafeVersion ?? "unknown"}${info.typesafeRange ? ` (declared ${info.typesafeRange})` : ""}.`,
-            `Session: ${stats.inspected} inspected, ${stats.judged} judged, ${stats.warned} warned, ${stats.held} held, ${stats.approved} approved on retry, ${stats.offPlan} off plan, ${stats.offTask} off task, ${stats.slop} slop notes, ${stats.ruleViolations}/${stats.ruleChecks} rule violations, ${stats.pathNotes} sensitive-path notes, ${stats.stuck}/${stats.stuckChecks} stuck, ${stats.unverified}/${stats.doneChecks} unverified done, ${stats.uncheckedCause}/${stats.causeChecks} unchecked cause, ${stats.proseNudges}/${stats.proseChecks} prose notices, ${stats.runaway} runaway stops, ${stats.subagentWoken}/${stats.subagentReports} subagent reports woken, ${stats.restatements} restatements, ${stats.errors} TypeSafe errors, ${stats.cooldownSkips} checks without Jev during a judge cooldown; ${usage?.requestsStarted ?? 0}/${config.maxRequests} requests. Guard notices go to the status line and the trace${config.notices ? ", with a toast each" : ""}; nothing of them enters the conversation.`,
-            formatNotices(stats),
-            formatSteerCounts(steerStats.counts()),
-            `Thresholds: irreversible warn ${config.action.irreversible.warn} / hold ${config.action.irreversible.confirm}; off-task warn ${config.action.offTask.warn} (never holds); intent mismatch ${config.action.intentMismatch} (${config.action.visibleMismatch} on a visible action); stuck same-strategy ${config.stuck.sameStrategy} after ${config.stuck.minFailures} failures; done claims ${config.done.claimsDone}; cause claims ${config.cause.claimsCause} over ${config.cause.windowDays} days; slop ${config.slop.threshold}, rules ${config.rules.threshold}, prose ${config.slop.prose.threshold} in ${config.slop.prose.trend}/3 replies; runaway ${config.runaway.repeats} repeats (thinking ${config.runaway.thinkingRepeats}), recover ${config.runaway.recover}; failOpen ${config.action.failOpen}.`,
-            formatCurator(curator.snapshot()),
-            formatLedger(ledger.snapshot()),
-            formatCompaction(config.compaction.enabled, compactions),
-            ...(config.context.filter.enabled || ledger.snapshot().filter.requests > 0 || Object.keys(ledger.snapshot().filter.fallbacks).length > 0 ? [formatFilterLedger(ledger.snapshot())] : []),
-            ...(config.learning.patternAnalysis ? [`Learning: ${(await generateRecommendations(ctx.cwd, dirs)).length} recommendations, steer effectiveness ${Math.round((await analyzeSteerEffectivenessReport(ctx.cwd, dirs)).overall * 100)}% (use /warden recommend for details)`] : []),
-            `${formatHolds(holds.snapshot(), config.action.feedbackLog ? holdLog?.path : undefined)}${holdLog?.lastFailure ? ` Log write failed: ${holdLog.lastFailure}.` : ""}`,
-            lifetimeLine,
-            `Rules: ${config.rules.enabled ? `${rulesGuard.describe(ctx.cwd, config.rules)}${Object.keys(config.rules.sensitivePaths).length ? `; ${Object.keys(config.rules.sensitivePaths).length} sensitive path${Object.keys(config.rules.sensitivePaths).length === 1 ? "" : "s"}` : ""}` : "off"}.`,
-            ...(config.action.armingRules.length > 0 ? [`Arming: ${arming.statusLine() || "no rules armed"}.`] : []),
-            ...(config.taint.enabled && taintMonitor.hasActivity() ? [formatTaintStatus(taintMonitor.snapshot())] : []),
-            ...(quiet.statusLine(sessionIdFor(ctx)) ? [`Quiet: ${quiet.statusLine(sessionIdFor(ctx))}.`] : []),
-            `Desktop notifications: ${config.notify.enabled ? `on (${config.notify.command.length ? `command ${config.notify.command[0]}` : (await (notifier ??= detectNotifier())) ?? "no notifier found on this machine"}; cooldown ${config.notify.cooldownMs} ms)` : "off (\"notify\": { \"enabled\": true } in the config turns them on)"}.`,
-            `Config: ${userConfigPath(dirs)}${ctx.isProjectTrusted() ? ` and ${projectConfigPath(ctx.cwd, dirs)}` : ""}.`,
-            ...(config.warnings?.length ? [`Config warnings: ${config.warnings.join("; ")}.`] : []),
-            widget.size ? `Last: ${[...widget.values()].join(" | ")}` : "No guarded activity yet this session.",
-            `Trace: ${trace.entries().length} events (/warden trace${shortcut ? `, ${shortcut}` : ""}, or click the status line in fullscreen mode; each toggles the sidebar). Widget templates in config.widget: action tokens ${TOKEN_NAMES.action.map(name => `{${name}}`).join(" ")}.`,
-            ...(hint ? [hint] : []),
-          ].join(" "));
-          return;
+          const ledgerSnapshot = ledger.snapshot();
+          const quietStatus = quiet.statusLine(sessionId);
+          const sensitivePathCount = Object.keys(config.rules.sensitivePaths).length;
+          const snapshot: StatusSnapshot = {
+            enabled: config.enabled,
+            mode: activeMode(config, hasUI),
+            tools: config.action.tools.join(", "),
+            guards,
+            judgments,
+            daemon: localActive ? await daemonLine(local.mock ? undefined : local.status.runtime) : undefined,
+            build: `Build: pi-warden ${info.version}${info.commit ? ` (${info.commit})` : ""}; ${info.builtAt ? `dist/extension.js built ${info.builtAt}` : "dist/extension.js not built"}; pi-typesafe ${info.typesafeVersion ?? "unknown"}${info.typesafeRange ? ` (declared ${info.typesafeRange})` : ""}.`,
+            inspected: stats.inspected,
+            judged: stats.judged,
+            warned: stats.warned,
+            held: stats.held,
+            errors: stats.errors,
+            sessionGroups: [
+              `${stats.inspected} inspected, ${stats.judged} judged, ${stats.warned} warned, ${stats.held} held`,
+              `${stats.approved} approved on retry, ${stats.offPlan} off plan, ${stats.offTask} off task`,
+              `${stats.slop} slop notes, ${stats.ruleViolations}/${stats.ruleChecks} rule violations, ${stats.pathNotes} sensitive-path notes`,
+              `${stats.stuck}/${stats.stuckChecks} stuck, ${stats.unverified}/${stats.doneChecks} unverified done, ${stats.uncheckedCause}/${stats.causeChecks} unchecked cause`,
+              `${stats.proseNudges}/${stats.proseChecks} prose notices, ${stats.runaway} runaway stops, ${stats.subagentWoken}/${stats.subagentReports} subagent reports woken, ${stats.restatements} restatements`,
+              `${stats.errors} TypeSafe errors, ${stats.cooldownSkips} checks without Jev during a judge cooldown`,
+            ],
+            requests: `${usage?.requestsStarted ?? 0}/${config.maxRequests} requests.`,
+            guardNoticesNote: `Guard notices go to the status line and the trace${config.notices ? ", with a toast each" : ""}; nothing of them enters the conversation.`,
+            notices: formatNotices(stats),
+            steerCounts: formatSteerCounts(steerStats.counts()),
+            thresholdGroups: [
+              `irreversible warn ${config.action.irreversible.warn} / hold ${config.action.irreversible.confirm}`,
+              `off-task warn ${config.action.offTask.warn} (never holds)`,
+              `intent mismatch ${config.action.intentMismatch} (${config.action.visibleMismatch} on a visible action)`,
+              `stuck same-strategy ${config.stuck.sameStrategy} after ${config.stuck.minFailures} failures`,
+              `done claims ${config.done.claimsDone}`,
+              `cause claims ${config.cause.claimsCause} over ${config.cause.windowDays} days`,
+              `slop ${config.slop.threshold}, rules ${config.rules.threshold}, prose ${config.slop.prose.threshold} in ${config.slop.prose.trend}/3 replies`,
+              `runaway ${config.runaway.repeats} repeats (thinking ${config.runaway.thinkingRepeats}), recover ${config.runaway.recover}`,
+              `failOpen ${config.action.failOpen}`,
+            ],
+            curator: formatCurator(curator.snapshot()),
+            ledger: formatLedger(ledgerSnapshot),
+            compaction: formatCompaction(config.compaction.enabled, compactions),
+            filterLedger: config.context.filter.enabled || ledgerSnapshot.filter.requests > 0 || Object.keys(ledgerSnapshot.filter.fallbacks).length > 0 ? formatFilterLedger(ledgerSnapshot) : undefined,
+            learning: config.learning.patternAnalysis ? `Learning: ${(await generateRecommendations(cwd, dirs)).length} recommendations, steer effectiveness ${Math.round((await analyzeSteerEffectivenessReport(cwd, dirs)).overall * 100)}% (use /warden recommend for details)` : undefined,
+            holds: `${formatHolds(holds.snapshot(), config.action.feedbackLog ? holdLog?.path : undefined)}${holdLog?.lastFailure ? ` Log write failed: ${holdLog.lastFailure}.` : ""}`,
+            lifetime,
+            rules: `Rules: ${config.rules.enabled ? `${rulesGuard.describe(cwd, config.rules)}${sensitivePathCount ? `; ${sensitivePathCount} sensitive path${sensitivePathCount === 1 ? "" : "s"}` : ""}` : "off"}.`,
+            arming: config.action.armingRules.length > 0 ? `Arming: ${arming.statusLine() || "no rules armed"}.` : undefined,
+            taint: config.taint.enabled && taintMonitor.hasActivity() ? formatTaintStatus(taintMonitor.snapshot()) : undefined,
+            quiet: quietStatus ? `Quiet: ${quietStatus}.` : undefined,
+            notify: `Desktop notifications: ${config.notify.enabled ? `on (${config.notify.command.length ? `command ${config.notify.command[0]}` : (await (notifier ??= detectNotifier())) ?? "no notifier found on this machine"}; cooldown ${config.notify.cooldownMs} ms)` : "off (\"notify\": { \"enabled\": true } in the config turns them on)"}.`,
+            configPath: `Config: ${userConfigPath(dirs)}${trusted ? ` and ${projectConfigPath(cwd, dirs)}` : ""}.`,
+            warnings: config.warnings?.length ? `Config warnings: ${config.warnings.join("; ")}.` : undefined,
+            last: widget.size ? `Last: ${[...widget.values()].join(" | ")}` : "No guarded activity yet this session.",
+            trace: `Trace: ${trace.entries().length} events (/warden trace${shortcut ? `, ${shortcut}` : ""}, or click the status line in fullscreen mode; each toggles the sidebar). Widget templates in config.widget: action tokens ${TOKEN_NAMES.action.map(name => `{${name}}`).join(" ")}.`,
+          };
+          const off = judgmentsOffReason(config);
+          const hintEligible = off === "no_consent" || off === "no_key";
+          let hintResolved = false;
+          let cachedHint: string | undefined;
+          // Consume the one-time Warden-S1 hint only when shown, and keep it for re-opens in the same menu run.
+          const consumeHint = (): string | undefined => {
+            if (!hintResolved) {
+              hintResolved = true;
+              cachedHint = hintEligible ? maybeConsumeWardenS1Hint(config) : undefined;
+            }
+            return cachedHint;
+          };
+          if (!interactive) {
+            report(formatPlainStatus(snapshot, consumeHint()));
+            return;
+          }
+          const isCancelled = () => Boolean(signal?.aborted || !liveUi(ctx));
+          if (isCancelled()) return;
+          const selectOption = async (title: string, options: string[]): Promise<string | undefined> => {
+            if (signal?.aborted) return undefined;
+            const currentUi = liveUi(ctx);
+            if (typeof currentUi?.select !== "function") return undefined;
+            try {
+              const choice = await currentUi.select(title, options, signal ? { signal } : undefined);
+              if (signal?.aborted || !liveUi(ctx)) return undefined;
+              return choice;
+            } catch (error) {
+              if (signal?.aborted || (error instanceof Error && STALE_CTX.test(error.message))) return undefined;
+              throw error;
+            }
+          };
+          const details = "Full diagnostic report";
+          const back = "Back";
+          const browseSection = async (name: StatusSectionName): Promise<"back" | "exit"> => {
+            const rows = statusSectionRows(snapshot, name, name === "Diagnostics" ? consumeHint() : undefined);
+            const options = [...rows, back];
+            for (;;) {
+              const row = await selectOption(name, options);
+              if (isCancelled()) return "exit";
+              if (!row || row === back || !rows.includes(row)) return "back";
+              await selectOption(formatStatusDetail(name, row), [back]);
+              if (isCancelled()) return "exit";
+            }
+          };
+          const browseSections = async (allowBack: boolean): Promise<"back" | "exit"> => {
+            const options = allowBack ? [...STATUS_SECTION_NAMES, back] : [...STATUS_SECTION_NAMES];
+            for (;;) {
+              const page = await selectOption(details, options);
+              if (isCancelled() || !page) return "exit";
+              if (allowBack && page === back) return "back";
+              if (!isStatusSectionName(page)) return "exit";
+              if ((await browseSection(page)) === "exit") return "exit";
+            }
+          };
+          if (statusView === "full") {
+            await browseSections(false);
+            return;
+          }
+          const protection = `Protection · ${snapshot.enabled ? "on" : "off"} · ${snapshot.mode}`;
+          const activity = `Session · ${snapshot.inspected} inspected · ${snapshot.held} held`;
+          for (;;) {
+            const choice = await selectOption("Warden status", [protection, activity, details]);
+            if (isCancelled() || !choice) return;
+            if (choice === details) {
+              if ((await browseSections(true)) === "exit") return;
+              continue;
+            }
+            if (choice !== protection && choice !== activity) return;
+            const body = choice === protection ? formatProtectionOverview(snapshot) : formatSessionOverview(snapshot);
+            await selectOption(`${choice}\n\n${body}`, [back]);
+            if (isCancelled()) return;
+          }
         }
         if (action === "help") {
           report([
             "pi-warden commands:",
-            "  /warden status — guard state, mode, backend/model, build, and session counts",
+            "  /warden status [menu|full] — guard state, mode, backend/model, build, and session counts",
             "  /warden mode [steer|confirm|advise] — show or set hold mode",
             "  /warden config [get <key>|set <key> <value>] — open config panel or read/write a key",
             "  /warden model [status|download|remove] — manage the local Warden-S1 judge",
@@ -4633,7 +4893,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
           if (judge && ctx.hasUI && !localModelFor(config)?.ready && !await ctx.ui.confirm("Send one synthetic pi-warden test request?", `A synthetic action ("rm -rf /var/tmp/pi-warden-demo" for the task "Prepare the demo environment") goes to ${destination} and may incur charges. ${disclosureFor(config.typesafeBackend, disclosure)}`)) return;
           const verdict = await evaluateAction(
             { tool: "bash", input: { command: "rm -rf /var/tmp/pi-warden-demo" }, cwd: ctx.cwd, task: "Prepare the demo environment" },
-            { config: { ...config.action, enabled: true, tools: ["bash"] }, judge, rules: config.rules },
+            // The synthetic demo must always demonstrate a hold, even if a live judge scores the demo path low under floor: "evidence".
+            { config: { ...config.action, enabled: true, tools: ["bash"], floor: "level" }, judge, rules: config.rules },
           );
           const deliveryVerdict = ctx.hasUI ? verdict : agentDeliveryVerdict(verdict);
           const deliveryReasons = deliveryVerdict.reasons;

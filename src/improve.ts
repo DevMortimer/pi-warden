@@ -10,8 +10,9 @@
  * arming session id and its expiry, and every guard asks it with its own session id, so a window armed by one session
  * never silences another. It expires by the clock: no timer, no state on disk, and no path that leaves a judge muted.
  */
+import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "./atomic.js";
 import { userConfigPath } from "./config.js";
 import type { HostDirs } from "./host-dirs.js";
@@ -493,7 +494,7 @@ export function improveRequest(options: ImproveRequestOptions): { prompt: string
       "- Read the session files listed above that bear on a count you mean to change, and judge what actually went wrong in them.",
       `- Change a rule only for a count printed above. For every rule you add or change, write a \`Measured YYYY-MM-DD: …\` line inside that rule's section that names the count (its label and value) and the session file it came from.`,
       `- If nothing printed above supports a change, say what the counts show and change nothing. When rule judgments is above 0, say the rules held; when it is 0, say the rules guard judged nothing, so nothing is known about the rules.`,
-      `- Edit ${options.file} in place with your own tools (edit or write). Do not change any other file. A timestamped backup already sits beside it.`,
+      `- Edit ${options.file} in place with your own tools (edit or write). Do not change any other file. A timestamped backup is saved in pi-warden's data folder before this turn.`,
       `- Make at most ${IMPROVE_MAX_CHANGES} rule changes. Change a rule in place; do not add a second section with a heading the file already has, and if a rule already carries a \`Measured …\` line, replace that line instead of adding another, so a second run does not duplicate one.`,
       "- Hand-over bound: you get these counts, the session file paths above, the rules file text, and at most one short excerpt per finding. Do not scan directories or read session files that are not listed; stop before the list ends only if a file is unreadable, and say which files you did not read.",
       "- When you are done, reply with one line per rule you added, changed or removed, with the count you cited.",
@@ -660,9 +661,11 @@ export function formatDiff(before: string, after: string, context = 1): string {
   return out.join("\n");
 }
 
-/** The backup path beside the file: the file name, the UTC time, and `.bak`. */
-export function backupPathFor(file: string, now = Date.now()): string {
-  return `${file}.bak-${new Date(now).toISOString().replace(/[:.]/g, "-")}`;
+/** The backup path under pi-warden's data folder: `<dataDir>/backups/<projectHash>/<file>.bak-<UTC time>`. */
+export function backupPathFor(file: string, now = Date.now(), dirs: HostDirs = defaultHostDirs()): string {
+  const project = createHash("sha256").update(dirname(resolve(file))).digest("hex").slice(0, 12);
+  const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
+  return join(dirname(userConfigPath(dirs)), "backups", project, `${basename(file)}.bak-${stamp}`);
 }
 
 export interface BackupResult {
@@ -671,11 +674,12 @@ export interface BackupResult {
 }
 
 /**
- * Copies the rules file to a timestamped name beside it before the model's turn, through a temporary name and a rename.
- * The rules file itself is untouched: the model edits it, and the pass compares against this copy afterwards.
+ * Copies the rules file to a timestamped backup under pi-warden's data folder before the model's turn, through a
+ * temporary name and a rename, so the repository root stays clean. The rules file itself is untouched: the model
+ * edits it, and the pass compares against this copy afterwards.
  */
-export async function backupRulesFile(file: string, before: string, now = Date.now()): Promise<BackupResult> {
-  const path = backupPathFor(file, now);
+export async function backupRulesFile(file: string, before: string, now = Date.now(), dirs: HostDirs = defaultHostDirs()): Promise<BackupResult> {
+  const path = backupPathFor(file, now, dirs);
   try {
     await writeFileAtomic(path, before);
   } catch (error) {

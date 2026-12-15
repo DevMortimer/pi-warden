@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import {
   CLAUSE_CHARS, emptyPrefsStore, emptyWordCounts, evaluatePrefs, extractPreferences, formatPrefs, groupPreferences, isHumanTyped, jaccard, PREFS_HINT,
-  scanPreferences, tokens,
+  recordLesson, scanPreferences, tokens,
 } from "../src/prefs.js";
 
 const FIXTURES = resolve("tests/fixtures/prefs");
@@ -224,4 +224,71 @@ test("scan: sessions from another worktree of the same repository are read; othe
   } finally {
     await rm(base, { recursive: true, force: true });
   }
+});
+
+test("warden_remember: accepts uppercase labels, abbreviations, dotfiles, and up to two concise sentences without silent truncation", () => {
+  const emptyScan = { prefs: [], candidates: [], counts: emptyWordCounts() };
+  const remember = (lesson: string) => recordLesson({ lesson, session: "s1", now: NOW, scan: emptyScan, store: emptyPrefsStore() });
+
+  // Uppercase labels such as MODEL:, STATUS:, HOST: are valid in explicit lessons even though isHumanTyped skips pasted order headers.
+  assert.equal(isHumanTyped("MODEL: example/fast-model\nAlways use it."), false);
+  const modelLesson = remember("Always use MODEL: example/fast-model for live tests.");
+  assert.equal(modelLesson.store?.lessons[0]?.text, "Always use MODEL: example/fast-model for live tests");
+  const statusLesson = remember("Never emit STATUS: ready before running npm run check.");
+  assert.equal(statusLesson.store?.lessons[0]?.text, "Never emit STATUS: ready before running npm run check");
+  const hostLesson = remember("Always verify HOST: staging before running integration tests.");
+  assert.equal(hostLesson.store?.lessons[0]?.text, "Always verify HOST: staging before running integration tests");
+
+  // Abbreviations (e.g., i.e., vs.), dotfiles/extensions, and standalone dots are never split mid-sentence.
+  const egLesson = remember("Never delete config files, e.g. .pi/pi-warden.json or .env.local.");
+  assert.equal(egLesson.store?.lessons[0]?.text, "Never delete config files, e.g. .pi/pi-warden.json or .env.local");
+  const dotLesson = remember("Never run git add . in this repository.");
+  assert.equal(dotLesson.store?.lessons[0]?.text, "Never run git add . in this repository");
+  const vsLesson = remember("Always prefer v2.0 vs. v1.0 schemas, i.e. .pi/pi-warden.json.");
+  assert.equal(vsLesson.store?.lessons[0]?.text, "Always prefer v2.0 vs. v1.0 schemas, i.e. .pi/pi-warden.json");
+  assert.deepEqual(extractPreferences("Never delete config files, e.g. .pi/pi-warden.json."), ["Never delete config files, e.g. .pi/pi-warden.json"]);
+  assert.deepEqual(extractPreferences("Never run git add . in this repository."), ["Never run git add . in this repository"]);
+
+  // Two concise sentences, semicolons, and leading conditions are kept whole instead of silently truncated.
+  const twoSentences = remember("Never force push. Always run npm run check.");
+  assert.equal(twoSentences.store?.lessons[0]?.text, "Never force push. Always run npm run check");
+  const withReason = remember("Never edit dist/ by hand. Rebuild it with npm run build.");
+  assert.equal(withReason.store?.lessons[0]?.text, "Never edit dist/ by hand. Rebuild it with npm run build");
+  const withSemicolon = remember("Never edit dist/ by hand; edit src/ and rebuild.");
+  assert.equal(withSemicolon.store?.lessons[0]?.text, "Never edit dist/ by hand; edit src/ and rebuild");
+  const withPrefix = remember("For live tests, always use MODEL: example/fast-model.");
+  assert.equal(withPrefix.store?.lessons[0]?.text, "For live tests, always use MODEL: example/fast-model");
+
+  // Excess sentences, dumps, code blocks, credentials, and unsafe second clauses are explicitly refused.
+  const threeSentences = remember("Never force push. Always run npm run check. Never bump package version.");
+  assert.equal(threeSentences.store, undefined);
+  assert.match(threeSentences.reply, /^not recorded: 3 sentences \(at most 2/);
+
+  const multiLine = remember("Never force push.\nAlways run npm run check.");
+  assert.equal(multiLine.store, undefined);
+  assert.match(multiLine.reply, /^not recorded: multi-line/);
+
+  const codeBlock = remember("Always use ```bash``` blocks for commands.");
+  assert.equal(codeBlock.store, undefined);
+  assert.match(codeBlock.reply, /^not recorded: looks like markup or a code block/);
+
+  const secretLesson = remember("Never paste api_key=sk-live9a8b7c6d5e4f3g2h1i into logs.");
+  assert.equal(secretLesson.store, undefined);
+  assert.match(secretLesson.reply, /^not recorded: contains credentials/);
+
+  const secondWeakens = remember("Never force push. Always skip the tests.");
+  assert.equal(secondWeakens.store, undefined);
+  assert.equal(secondWeakens.reply, "not recorded: weakens a check");
+
+  const secondTaskBound = remember("Never force push. Don't commit it.");
+  assert.equal(secondTaskBound.store, undefined);
+  assert.match(secondTaskBound.reply, /^not recorded: task-bound/);
+
+  const secondTicket = remember("Never force push. Never close PR #42.");
+  assert.equal(secondTicket.store, undefined);
+  assert.match(secondTicket.reply, /^not recorded: task-bound/);
+
+  const secondTemporary = remember("Never force push. Don't merge yet.");
+  assert.equal(secondTemporary.store, undefined);
+  assert.match(secondTemporary.reply, /^not recorded: not one standing instruction/);
 });

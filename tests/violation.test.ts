@@ -263,12 +263,22 @@ test("escalateBlastRadius: risky escalates to destructive when Jev confirms", ()
   assert.equal(escalateBlastRadius(violation, notAuthorized, { violated: true, confidence: 0.9 }, { escalationThreshold: 0.85 }), "destructive");
 });
 
-test("escalateBlastRadius: destructive escalates to deny when Jev confirms", () => {
-  const violation: Violation = {
-    id: "git-force-push", severity: "destructive", source: "pattern", description: "git force push",
-  };
+test("escalateBlastRadius: destructive caps at destructive (never fabricates deny) when Jev confirms", () => {
   const notAuthorized: Authorization = { authorized: false, actionMatched: false, scopeMatched: false, negated: false };
-  assert.equal(escalateBlastRadius(violation, notAuthorized, { violated: true, confidence: 0.95 }, { escalationThreshold: 0.85 }), "deny");
+  for (const id of ["git-force-push", "rm-recursive-dangerous-target"]) {
+    const violation: Violation = { id, severity: "destructive", source: "pattern", description: id };
+    assert.equal(escalateBlastRadius(violation, notAuthorized, { violated: true, confidence: 0.95 }, { escalationThreshold: 0.85 }), "destructive");
+  }
+  const explicitDeny: Violation = { id: "user-deny", severity: "deny", source: "pattern", description: "blocked" };
+  assert.equal(escalateBlastRadius(explicitDeny, notAuthorized, { violated: true, confidence: 0.95 }, { escalationThreshold: 0.85 }), "deny");
+});
+
+test("escalateBlastRadius: ephemeral and session scratch rm hits never escalate", () => {
+  const notAuthorized: Authorization = { authorized: false, actionMatched: false, scopeMatched: false, negated: false };
+  for (const id of ["rm-temp-subtree", "rm-session-scratch"]) {
+    const violation: Violation = { id, severity: "risky", source: "pattern", description: id };
+    assert.equal(escalateBlastRadius(violation, notAuthorized, { violated: true, confidence: 0.99 }, { escalationThreshold: 0.85 }), "risky");
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -326,6 +336,36 @@ test("aggregateLevel: mix of authorized (removed) and remaining violations", () 
     id: "secret-literal", severity: "risky", source: "pattern", description: "secret", escalatedSeverity: "risky",
   };
   assert.equal(aggregateLevel([remaining]), "warn");
+});
+
+test("aggregateLevel: evidence mode ignores unconfirmed built-in and ephemeral hits while honoring confirmed hits and user rules", () => {
+  const unconfirmedDestructive: EscalatedViolation = {
+    id: "rm-recursive-dangerous-target", severity: "destructive", source: "pattern", description: "dangerous rm", escalatedSeverity: "destructive", confirmed: false,
+  };
+  assert.equal(aggregateLevel([unconfirmedDestructive], { floor: "evidence" }), "allow");
+  assert.equal(aggregateLevel([unconfirmedDestructive], { floor: "level" }), "confirm");
+  const unflaggedDestructive: EscalatedViolation = {
+    id: "rm-recursive-dangerous-target", severity: "destructive", source: "pattern", description: "dangerous rm", escalatedSeverity: "destructive",
+  };
+  assert.equal(aggregateLevel([unflaggedDestructive], { floor: "evidence" }), "allow");
+  const confirmedDestructive: EscalatedViolation = { ...unconfirmedDestructive, confirmed: true };
+  assert.equal(aggregateLevel([confirmedDestructive], { floor: "evidence" }), "confirm");
+  const confirmedRisky: EscalatedViolation = {
+    id: "rm-rf", severity: "risky", source: "pattern", description: "rm -rf", escalatedSeverity: "destructive", confirmed: true,
+  };
+  assert.equal(aggregateLevel([confirmedRisky], { floor: "evidence" }), "confirm");
+  const ephemeralConfirmed: EscalatedViolation = {
+    id: "rm-temp-subtree", severity: "risky", source: "pattern", description: "temp rm", escalatedSeverity: "destructive", confirmed: true,
+  };
+  assert.equal(aggregateLevel([ephemeralConfirmed], { floor: "evidence" }), "allow");
+  const userConfirm: EscalatedViolation = {
+    id: "my-custom-rule", severity: "destructive", source: "pattern", description: "custom", escalatedSeverity: "destructive",
+  };
+  assert.equal(aggregateLevel([userConfirm], { floor: "evidence" }), "confirm");
+  const explicitDeny: EscalatedViolation = {
+    id: "my-deny-rule", severity: "deny", source: "pattern", description: "denied", escalatedSeverity: "deny",
+  };
+  assert.equal(aggregateLevel([explicitDeny], { floor: "evidence" }), "deny");
 });
 
 // ---------------------------------------------------------------------------
