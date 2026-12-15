@@ -596,3 +596,27 @@ test("the config panel shows the session's snapshot, and a save reports the chan
   assert.equal(getNestedValue(readUserConfig(panel.dirs), "widget.barMode"), "live", "the file holds the new value");
   assert.deepEqual(seen, [["widget.barMode", "live"]], "the session hears the key it must apply at once");
 });
+
+test("config panel: typing 'q' inside a text value stages and saves cleanly, and malformed config.json is never overwritten", t => {
+  const panel = configPanel(t, { widget: { shortcut: "ctrl+shift+w" }, extra: "keep" });
+  panel.text("widget.shortcut", "ctrl+shift+w", "ctrl+q");
+  panel.press("s");
+  assert.equal(getNestedValue(readUserConfig(panel.dirs), "widget.shortcut"), "ctrl+q");
+
+  // Corrupt config.json on disk: saving must fail with a notice and preserve raw bytes byte-for-byte.
+  const broken = "{\n  \"mode\": \"steer\",\n  // invalid comment\n";
+  writeFileSync(userConfigPath(panel.dirs), broken);
+  panel.text("widget.shortcut", "ctrl+q", "alt+q");
+  panel.press("s");
+  assert.equal(panel.bytes(), broken, "malformed config.json must stay untouched byte-for-byte");
+  assert.match(panel.render(), /Save failed\. Retry s\..*invalid JSON/i);
+  assert.ok(panel.selected("widget.shortcut")!.includes("alt+q *"), "staged edit stays intact for retry");
+
+  // Selector saves also refuse to clobber malformed config.json.
+  panel.select("mode");
+  panel.press(enter);
+  panel.press(right);
+  panel.press(enter);
+  assert.equal(panel.bytes(), broken, "selector save must not overwrite malformed config.json");
+  assert.match(panel.render(), /Save failed\. Retry Enter\..*invalid JSON/i);
+});

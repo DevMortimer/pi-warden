@@ -4660,7 +4660,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
           if (judge && ctx.hasUI && !localModelFor(config)?.ready && !await ctx.ui.confirm("Send one synthetic pi-warden test request?", `A synthetic action ("rm -rf /var/tmp/pi-warden-demo" for the task "Prepare the demo environment") goes to ${destination} and may incur charges. ${disclosureFor(config.typesafeBackend, disclosure)}`)) return;
           const verdict = await evaluateAction(
             { tool: "bash", input: { command: "rm -rf /var/tmp/pi-warden-demo" }, cwd: ctx.cwd, task: "Prepare the demo environment" },
-            { config: { ...config.action, enabled: true, tools: ["bash"] }, judge, rules: config.rules },
+            // The synthetic demo must always demonstrate a hold, even if a live judge scores the demo path low under floor: "evidence".
+            { config: { ...config.action, enabled: true, tools: ["bash"], floor: "level" }, judge, rules: config.rules },
           );
           const deliveryVerdict = ctx.hasUI ? verdict : agentDeliveryVerdict(verdict);
           const deliveryReasons = deliveryVerdict.reasons;

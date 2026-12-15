@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { serialize, writeFileAtomic } from "./atomic.js";
 import { userConfigPath } from "./config.js";
 import { defaultHostDirs } from "./host-dirs.js";
-import { redact } from "./redact.js";
+import { findSecrets, partitionSecrets, redact } from "./redact.js";
 
 /**
  * Short automated sessions fill a project's directory quickly: on real data the newest 50 sessions covered three to six
@@ -187,8 +187,54 @@ function substantive(clause: string): boolean {
   return !TEMPORARY.test(clause) && tokens(clause).filter(word => word !== "not").length >= 2;
 }
 
-function sentences(text: string): string[] {
-  return text.split(/(?<=[.!?])\s+|\n+|;\s*/).map(part => part.trim()).filter(Boolean);
+/** Abbreviations whose trailing period does not end a sentence: dotted (`e.g.`, `i.e.`) and common short forms. */
+const DOTTED_ABBREV = /(?:^|[\s([{"'`])(?:[a-z]{1,2}\.){2,}$/i;
+const WORD_ABBREV = /(?:^|[\s([{"'`])(?:vs|cf|al|fig|no|approx|incl|excl|dept|ref|est|min|max|mr|mrs|ms|dr|prof|sr|jr|st|vol|ch|sec|pp|inc|ltd|corp)\.$/i;
+const ETC_ABBREV = /(?:^|[\s([{"'`])etc\.$/i;
+
+function sentences(text: string, splitSemicolon = true): string[] {
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n+/)) {
+    let start = 0;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]!;
+      if (splitSemicolon && ch === ";") {
+        const part = line.slice(start, i).trim();
+        if (part) out.push(part);
+        let next = i + 1;
+        while (next < line.length && /\s/.test(line[next]!)) next++;
+        start = next;
+        i = next - 1;
+        continue;
+      }
+      if ((ch === "!" || ch === "?") && i + 1 < line.length && /\s/.test(line[i + 1]!)) {
+        const part = line.slice(start, i + 1).trim();
+        if (part) out.push(part);
+        let next = i + 1;
+        while (next < line.length && /\s/.test(line[next]!)) next++;
+        start = next;
+        i = next - 1;
+        continue;
+      }
+      if (ch === "." && i + 1 < line.length && /\s/.test(line[i + 1]!)) {
+        const prev = i > start ? line[i - 1]! : "";
+        // Standalone `.`, `..`, `...`, and `/.` (e.g. `git add . in this repo`) are paths or ellipses, not sentence ends.
+        if (!prev || /[\s./]/.test(prev)) continue;
+        const candidate = line.slice(start, i + 1);
+        if (DOTTED_ABBREV.test(candidate) || WORD_ABBREV.test(candidate)) continue;
+        let next = i + 1;
+        while (next < line.length && /\s/.test(line[next]!)) next++;
+        if (ETC_ABBREV.test(candidate) && !/^[A-Z]/.test(line[next] ?? "")) continue;
+        const part = candidate.trim();
+        if (part) out.push(part);
+        start = next;
+        i = next - 1;
+      }
+    }
+    const tail = line.slice(start).trim();
+    if (tail) out.push(tail);
+  }
+  return out;
 }
 
 function tidy(clause: string): string {
@@ -197,20 +243,24 @@ function tidy(clause: string): string {
   return capped.charAt(0).toUpperCase() + capped.slice(1);
 }
 
+/** Extracts one standing-form clause from a single sentence, or undefined if it is not in a standing form. */
+function standingClauseFrom(sentence: string): string | undefined {
+  if (isQuestion(sentence)) return undefined;
+  const imperative = IMPERATIVE.exec(sentence);
+  if (imperative) {
+    const rest = imperative[2]!;
+    return NOT_A_PREFERENCE.test(rest) ? undefined : `${imperative[1]!.replace(/^please\s+/i, "")} ${rest}`;
+  }
+  const repeated = REPEATED.exec(sentence);
+  return repeated ? repeated[1] ?? repeated[2]! : STANDING.exec(sentence)?.[1];
+}
+
 /** The clauses in the standing forms (`don't`, `never`, `always`, `stop`, `from now on`, `next time`, `I told you`). */
 function standingClauses(text: string): string[] {
   if (!isHumanTyped(text)) return [];
   const found: string[] = [];
   for (const sentence of sentences(text)) {
-    if (isQuestion(sentence)) continue;
-    const imperative = IMPERATIVE.exec(sentence);
-    if (imperative) {
-      const rest = imperative[2]!;
-      if (!NOT_A_PREFERENCE.test(rest)) found.push(`${imperative[1]!.replace(/^please\s+/i, "")} ${rest}`);
-      continue;
-    }
-    const repeated = REPEATED.exec(sentence);
-    const clause = repeated ? repeated[1] ?? repeated[2]! : STANDING.exec(sentence)?.[1];
+    const clause = standingClauseFrom(sentence);
     if (clause) found.push(clause);
   }
   return found;
@@ -275,13 +325,30 @@ export const WEAKENS_CHECK: { readonly asked: readonly RegExp[]; readonly refuse
   ],
 };
 
+function weakensClause(text: string): boolean {
+  const trimmed = text.trim();
+  const negated = NEGATION.test(trimmed);
+  return (negated ? WEAKENS_CHECK.refused : WEAKENS_CHECK.asked).some(marker => marker.test(trimmed));
+}
+
 /** Rules 3 and 6: a clause that names one task, or that weakens a check, is never a standing preference to inject. */
 export function classifyClause(clause: string): PrefClass {
-  const text = clause.trim();
-  const negated = NEGATION.test(text);
-  if ((negated ? WEAKENS_CHECK.refused : WEAKENS_CHECK.asked).some(marker => marker.test(text))) return "weakens";
-  if (PRONOUN_OBJECT.test(text) || SPECIFIC_REFERENCE.test(text)) return "task-bound";
-  return "standing";
+  const parts = sentences(clause.trim(), true);
+  if (!parts.length) return "standing";
+  let taskBound = false;
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index]!;
+    const extracted = standingClauseFrom(part);
+    if (weakensClause(part) || (extracted !== undefined && weakensClause(extracted))) return "weakens";
+    if (SPECIFIC_REFERENCE.test(part)) taskBound = true;
+    // Check pronoun-only objects on the opening clause and on any standalone imperative clause; an explanatory second
+    // sentence ("Rebuild it with npm run build") may refer back to the noun named in sentence 1.
+    const checkPronoun = index === 0 || IMPERATIVE.test(part);
+    if (checkPronoun && (PRONOUN_OBJECT.test(part) || (extracted !== undefined && PRONOUN_OBJECT.test(extracted)))) {
+      taskBound = true;
+    }
+  }
+  return taskBound ? "task-bound" : "standing";
 }
 
 const STOP_WORDS = new Set([
@@ -803,19 +870,43 @@ export interface LessonInput {
   store: PrefsStore;
 }
 
+const LESSON_MAX_SENTENCES = 2;
+
 /**
- * The `warden_remember` gate. A lesson is recorded only in a standing form, not task-bound, keeping every check, and
- * within LESSON_CHARS. One that repeats a stored lesson confirms it; one that repeats a listed user preference is
- * counted for that preference. `store` is undefined when nothing changes.
+ * The `warden_remember` gate. Explicit lessons bypass user-message pasted-header filters (so labels such as `MODEL:`
+ * and `STATUS:` are accepted) while still rejecting multi-line dumps, markup/code blocks, and real credentials. Keeps
+ * up to two concise sentences whole within LESSON_CHARS with no silent truncation. One that repeats a stored lesson
+ * confirms it; one that repeats a listed user preference is counted for that preference. `store` is undefined when
+ * nothing changes.
  */
 export function recordLesson(input: LessonInput): { reply: string; store?: PrefsStore } {
   const raw = input.lesson.trim();
   if (raw.length > LESSON_CHARS) return { reply: `not recorded: longer than ${LESSON_CHARS} characters` };
-  const clauses = extractPreferences(raw);
-  if (clauses.length !== 1) {
+  if (/\r|\n/.test(raw)) return { reply: "not recorded: multi-line text; state a concise standing instruction on one line" };
+  if (raw.includes("```") || /^#{1,6}\s/.test(raw) || raw.startsWith("<") || /<([a-z][\w-]*)[^>]*>[\s\S]*<\/\1>/i.test(raw)) {
+    return { reply: "not recorded: looks like markup or a code block; state a plain standing instruction" };
+  }
+  if (partitionSecrets(findSecrets(raw), raw).real.length > 0) {
+    return { reply: "not recorded: contains credentials; remove secret values before recording a lesson" };
+  }
+  const parts = sentences(raw, false);
+  if (!parts.length || parts.some(isQuestion)) {
     return { reply: "not recorded: not one standing instruction; state it once, with don't, never, always, stop, from now on, or next time, and no temporary words such as yet, now, until, or this PR" };
   }
-  const text = clauses[0]!;
+  if (parts.length > LESSON_MAX_SENTENCES) {
+    return { reply: `not recorded: ${parts.length} sentences (at most ${LESSON_MAX_SENTENCES} concise sentences allowed); record separate lessons individually` };
+  }
+  const subclauses = sentences(raw, true);
+  if (subclauses.some(part => TEMPORARY.test(part))) {
+    return { reply: "not recorded: not one standing instruction; state it once, with don't, never, always, stop, from now on, or next time, and no temporary words such as yet, now, until, or this PR" };
+  }
+  const standing = subclauses.map(standingClauseFrom).filter((clause): clause is string => clause !== undefined && substantive(clause));
+  if (!standing.length) {
+    return { reply: "not recorded: not one standing instruction; state it once, with don't, never, always, stop, from now on, or next time, and no temporary words such as yet, now, until, or this PR" };
+  }
+  const cleaned = redact(raw.replace(/\s+/g, " ").trim().replace(/[\s.,;:!]+$/, ""));
+  if (cleaned.length > LESSON_CHARS) return { reply: `not recorded: longer than ${LESSON_CHARS} characters` };
+  const text = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
   const kind = classifyClause(text);
   if (kind === "weakens") return { reply: "not recorded: weakens a check" };
   if (kind === "task-bound") return { reply: "not recorded: task-bound; name the standing rule, not a pronoun, ticket, branch, PR number, or hash" };

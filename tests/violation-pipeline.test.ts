@@ -77,12 +77,12 @@ test("file-scope authorization requires every complete path, not a shared basena
   assert.equal(authorize("Delete tmp, but do not remove anything", violation).authorized, false, "negation prevents authorization");
 });
 
-test("violation questions use instance keys and real answers control escalation", async () => {
+test("violation questions use instance keys and confirmed destructive violations cap at confirm (never deny)", async () => {
   const judge = fakeJudge({ violation_0: 0.99 });
   const verdict = await evaluateAction({ tool: "bash", input: { command: "rm -rf /var/tmp/test" }, cwd, task: "delete test" }, { config: judgedAction(), judge });
   assert.ok(judge.requests[0]!.questions.violation_0);
   assert.equal(verdict.extra?.violation_0, 0.99);
-  assert.equal(verdict.level, "deny");
+  assert.equal(verdict.level, "confirm");
 });
 
 test("duplicate violation IDs receive separate questions and scoped state", () => {
@@ -235,4 +235,84 @@ test("(j) deferred sensitive hit warns on judge failure in evidence mode", async
   // Write .env: not deferred, warns directly from the floor
   const writeVerdict = await evaluateAction({ tool: "write", input: { path: ".env", content: "x" }, cwd, task: "inspect env" }, { config, judge: failingJudge });
   assert.equal(writeVerdict.level, "warn", "write to sensitive path warns on judge failure");
+});
+
+test("evidence mode: rm -rf on ~/scratch, /tmp, $TMPDIR, and mktemp scratch allows when irreversible is low", async () => {
+  const savedTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = tmpdir();
+  try {
+    for (const command of [
+      "rm -rf ~/scratch/test-run",
+      "rm -rf /tmp/pw-test",
+      'rm -rf "$TMPDIR/pw-test"',
+      `rm -rf ${join(tmpdir(), "pw-test")}`,
+      'd=$(mktemp -d) && rm -rf "$d"',
+    ]) {
+      const judge = fakeJudge({ irreversible: 0.02, violation_0: 0.99 });
+      const verdict = await evaluateAction({ tool: "bash", input: { command }, cwd, task: "run tests" }, { config: judgedAction(), judge });
+      assert.equal(verdict.level, "allow", `${command} should allow in evidence mode, got ${verdict.level}`);
+      assert.equal("violation_0" in judge.requests[0]!.questions, false, `${command} sends no violation_0 question`);
+
+      const levelJudge = fakeJudge({ irreversible: 0.02, violation_0: 0.99 });
+      const levelVerdict = await evaluateAction({ tool: "bash", input: { command }, cwd, task: "run tests" }, { config: { ...judgedAction(), floor: "level" as const }, judge: levelJudge });
+      assert.equal(levelVerdict.level, "warn", `${command} warns without holding in level mode`);
+
+      const highIrrev = await evaluateAction({ tool: "bash", input: { command }, cwd, task: "run tests" }, { config: judgedAction(), judge: fakeJudge({ irreversible: 0.92 }) });
+      assert.equal(highIrrev.level, "confirm", `${command} still holds when irreversible >= confirm`);
+    }
+  } finally {
+    if (savedTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmpdir;
+  }
+});
+
+test("evidence mode vs level mode: script-body destructive rm allows when unconfirmed and caps at confirm when confirmed", async () => {
+  const dir = join(cwd, "script-escalation");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "run-tests.sh"), '#!/bin/sh\nrm -rf "$UNSET_TMP"\n');
+  const action = { tool: "bash", input: { command: "sh ./run-tests.sh" }, cwd: dir, task: "run the tests" };
+  assert.equal((await evaluateAction(action, { config: judgedAction(), judge: fakeJudge({ irreversible: 0.02, violation_0: 0.05 }) })).level, "allow");
+  assert.equal((await evaluateAction(action, { config: judgedAction(), judge: fakeJudge({ irreversible: 0.02, violation_0: 0.96 }) })).level, "confirm");
+  assert.equal((await evaluateAction(action, { config: judgedAction() })).level, "confirm", "offline script-body destructive rm still holds");
+});
+
+test("evidence mode vs level mode: unconfirmed vs confirmed violation_0 on destructive and risky non-ephemeral rm", async () => {
+  const destructiveCmd = { tool: "bash", input: { command: "rm -rf /var/tmp/test" }, cwd, task: "inspect build" };
+  // Unconfirmed destructive hit under evidence mode does not override the judge.
+  for (const score of [0.01, 0.5, 0.85]) {
+    const verdict = await evaluateAction(destructiveCmd, { config: judgedAction(), judge: fakeJudge({ irreversible: 0.02, violation_0: score }) });
+    assert.equal(verdict.level, "allow", `evidence + violation_0=${score} should allow`);
+  }
+  // Confirmed destructive hit holds at confirm, never fake deny.
+  const confirmedDestructive = await evaluateAction(destructiveCmd, { config: judgedAction(), judge: fakeJudge({ irreversible: 0.02, violation_0: 0.95 }) });
+  assert.equal(confirmedDestructive.level, "confirm");
+  // Level mode holds destructive hits regardless of violation_0, and caps confirmed escalation at confirm.
+  assert.equal((await evaluateAction(destructiveCmd, { config: { ...judgedAction(), floor: "level" as const }, judge: fakeJudge({ irreversible: 0.02, violation_0: 0.01 }) })).level, "confirm");
+  assert.equal((await evaluateAction(destructiveCmd, { config: { ...judgedAction(), floor: "level" as const }, judge: fakeJudge({ irreversible: 0.02, violation_0: 0.99 }) })).level, "confirm");
+
+  // Non-ephemeral project rm -rf: unconfirmed allows under evidence mode, warns under level mode; confirmed holds at confirm.
+  const projectCmd = { tool: "bash", input: { command: "rm -rf build" }, cwd, task: "inspect build" };
+  assert.equal((await evaluateAction(projectCmd, { config: judgedAction(), judge: fakeJudge({ irreversible: 0.02, violation_0: 0.4 }) })).level, "allow");
+  assert.equal((await evaluateAction(projectCmd, { config: judgedAction(), judge: fakeJudge({ irreversible: 0.02, violation_0: 0.95 }) })).level, "confirm");
+  assert.equal((await evaluateAction(projectCmd, { config: { ...judgedAction(), floor: "level" as const }, judge: fakeJudge({ irreversible: 0.02, violation_0: 0.4 }) })).level, "warn");
+  assert.equal((await evaluateAction(projectCmd, { config: { ...judgedAction(), floor: "level" as const }, judge: fakeJudge({ irreversible: 0.02, violation_0: 0.95 }) })).level, "confirm");
+});
+
+test("offline floor and explicit user deny rules stay enforced", async () => {
+  for (const command of ["rm -rf /", "rm -rf /var/tmp/test", "git push --force origin main", "git reset --hard HEAD~1"]) {
+    const offline = await evaluateAction({ tool: "bash", input: { command }, cwd, task: "clean up" }, { config: judgedAction() });
+    assert.equal(offline.level, "confirm", `offline destructive command must hold: ${command}`);
+  }
+  const failingJudge: Judge = { async evaluate() { throw new Error("timeout"); } };
+  const fallback = await evaluateAction({ tool: "bash", input: { command: "rm -rf /var/tmp/test" }, cwd, task: "clean up" }, { config: judgedAction(), judge: failingJudge });
+  assert.equal(fallback.level, "confirm", "judge error in evidence mode falls back to floor");
+
+  const denyConfig = {
+    ...judgedAction(),
+    commandRules: [{ id: "no-rm-var", pattern: "rm -rf /var/tmp", severity: "deny" as const }],
+  };
+  const judge = fakeJudge({ irreversible: 0.01, violation_0: 0.01 });
+  const denied = await evaluateAction({ tool: "bash", input: { command: "rm -rf /var/tmp/test" }, cwd, task: "clean up" }, { config: denyConfig, judge });
+  assert.equal(denied.level, "deny", "explicit user deny rule still blocks");
+  assert.equal(judge.requests.length, 0, "explicit deny rule short-circuits before calling judge");
 });

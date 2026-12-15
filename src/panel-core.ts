@@ -389,7 +389,7 @@ class ConfigPanel implements Component {
       }
       return;
     }
-    if (data === "q" || matchesKey(data, Key.ctrl("c"))) { this.actions.close(); return; }
+    if (matchesKey(data, Key.ctrl("c")) || (data === "q" && draft?.type !== "text")) { this.actions.close(); return; }
     this.keepCursorVisible = true;
     if (matchesKey(data, Key.escape)) {
       if (draft) { this.draft = undefined; this.notice = ""; this.requestRender(); return; }

@@ -13,10 +13,17 @@ import { redact } from "./redact.js";
 import type { CallScores } from "./holds.js";
 
 const dbs = new Map<string, Promise<SqliteDb>>();
+const CANONICAL_ROOT_CACHE_MAX = 512;
 const canonicalRootCache = new Map<string, string>();
 let sqliteAvailable: boolean | undefined;
 /** Which module opened the learning database; undefined while learning is off. */
 let driver: SqliteDriver | undefined;
+
+/** Maximum UTF-16 code units kept per held call's task text in `hold_tasks`. */
+export const HOLD_TASK_MAX_CHARS = 4096;
+
+/** Maximum non-regretted allowed (`held = 0`) rows kept when allowed-row pruning is active. */
+export const MAX_ALLOWED_ROWS = 10_000;
 
 // --- Schema (shared constant) ---
 
@@ -65,16 +72,18 @@ const HOLDS_TABLE = HOLDS_TABLE_COLUMNS.map(([name, type]) => `    ${name} ${typ
 const HOLDS_INDEXES = `
   CREATE INDEX IF NOT EXISTS idx_holds_project_signature ON holds(project_root, signature_hash);
   CREATE INDEX IF NOT EXISTS idx_holds_outcome ON holds(outcome);
-  CREATE INDEX IF NOT EXISTS idx_holds_timestamp ON holds(timestamp);`;
+  CREATE INDEX IF NOT EXISTS idx_holds_timestamp ON holds(timestamp);
+  CREATE INDEX IF NOT EXISTS idx_holds_held_tool_ts ON holds(held, tool, timestamp);
+  CREATE INDEX IF NOT EXISTS idx_holds_project_held ON holds(project_root, held, timestamp);`;
 
 /**
- * Prose a held row carries and an allowed row does not: no reader and no calibration asks for it there.
- * Everything else a call writes -- the task text through `task_hash`, the plan, the scores, and the reasons --
- * stays on an allowed row, because calibration on field traffic reads it.
+ * Prose a held row carries and an allowed row does not: no reader asks for it there.
+ * Allowed rows keep only the judge data (`scores`, `reasons`), `plan`, preview, and outcome; task text lives in
+ * `hold_tasks` for held (`held = 1`) rows only.
  */
 const CLEARED_ON_ALLOWED_COLUMNS = ["context_summary", "agent_reason"];
 
-/** Text an earlier layout wrote for every call, held or not. The task text moves to `hold_tasks`; the rest goes. */
+/** Text an earlier layout wrote for every call, held or not. Held task text moves to `hold_tasks`; the rest goes. */
 const LEGACY_TEXT_COLUMNS = ["task", "input_summary", "preceding_actions", "prediction"];
 
 /** `hold_meta` keys: that the one-time move ran, and the highest row id an older session's row was settled at. */
@@ -82,11 +91,11 @@ const LAYOUT_KEY = "layout";
 const SETTLED_ID = "settled_id";
 
 /**
- * Three tables. `holds` keeps one row per judged call: the columns every reader uses on every row, the judge data
- * (`scores`, `reasons`) and the agent's plan, and the task text once in `hold_tasks`, which the row points at by
- * `task_hash`; a turn's task is not repeated for every call it made. A call that was not held carries no summary
- * and no agent reason, and that is most of what made the file large. `hold_meta` holds the two marks the startup
- * maintenance steps keep. The five columns at the end stay for the version that wrote them; see HOLDS_TABLE_COLUMNS.
+ * Three tables. `holds` keeps one row per persisted call: the columns every reader uses on every row, the judge data
+ * (`scores`, `reasons`) and the agent's plan, and for held (`held = 1`) rows the redacted, capped task text once in
+ * `hold_tasks` under `task_hash`. Allowed (`held = 0`) rows carry no task text, summary, or agent reason. `hold_meta`
+ * holds the two marks the startup maintenance steps keep. The five columns at the end stay for the version that wrote
+ * them; see HOLDS_TABLE_COLUMNS.
  */
 export const HOLDS_SCHEMA = `
   CREATE TABLE IF NOT EXISTS holds (${HOLDS_TABLE}
@@ -101,16 +110,25 @@ export const HOLDS_SCHEMA = `
   ) WITHOUT ROWID;${HOLDS_INDEXES}${CAUSES_SCHEMA}
 `;
 
+function cacheCanonicalRoot(key: string, value: string): string {
+  if (canonicalRootCache.has(key)) {
+    canonicalRootCache.delete(key);
+  } else if (canonicalRootCache.size >= CANONICAL_ROOT_CACHE_MAX) {
+    const oldest = canonicalRootCache.keys().next().value;
+    if (oldest !== undefined) canonicalRootCache.delete(oldest);
+  }
+  canonicalRootCache.set(key, value);
+  return value;
+}
+
 /** Resolve a git worktree (or subdirectory inside one) back to its main repository checkout without spawning git. */
 export function canonicalProjectRoot(cwd: string): string {
   const cached = canonicalRootCache.get(cwd);
-  if (cached !== undefined) return cached;
-  if (!cwd || !isAbsolute(cwd)) {
-    canonicalRootCache.set(cwd, cwd);
-    return cwd;
-  }
-  let result = cwd;
-  let dir = resolve(cwd);
+  if (cached !== undefined) return cacheCanonicalRoot(cwd, cached);
+  if (!cwd || !isAbsolute(cwd)) return cacheCanonicalRoot(cwd, cwd);
+  const resolved = resolve(cwd);
+  let result = resolved;
+  let dir = resolved;
   for (;;) {
     const dotGit = join(dir, ".git");
     let st: ReturnType<typeof statSync> | undefined;
@@ -147,7 +165,7 @@ export function canonicalProjectRoot(cwd: string): string {
           }
         }
       } catch {
-        result = cwd;
+        result = resolved;
       }
       break;
     }
@@ -155,8 +173,18 @@ export function canonicalProjectRoot(cwd: string): string {
     if (parent === dir) break;
     dir = parent;
   }
-  canonicalRootCache.set(cwd, result);
-  return result;
+  return cacheCanonicalRoot(cwd, result);
+}
+
+/** Redact and clip held-row task text without splitting a UTF-16 surrogate pair. */
+export function clipHoldTask(text: string, limit = HOLD_TASK_MAX_CHARS): string {
+  const safe = redact(text);
+  if (safe.length <= limit) return safe;
+  if (limit <= 0) return "";
+  let end = limit;
+  const last = safe.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return safe.slice(0, end);
 }
 
 /** The task text hash: the key of hold_tasks. */
@@ -259,14 +287,16 @@ function writeMeta(d: SqliteDb, key: string, value: number): void {
   d.prepare("INSERT INTO hold_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
 }
 
-/** The task text of each row moves into `hold_tasks` once; the row keeps the hash. */
+/** Held rows move their redacted, capped task text into `hold_tasks` once; allowed rows carry no task text. */
 function moveTaskText(d: SqliteDb, fromId: number): void {
   const insert = d.prepare("INSERT OR IGNORE INTO hold_tasks (hash, text) VALUES (?, ?)");
   const update = d.prepare("UPDATE holds SET task_hash = ? WHERE id = ?");
-  const rows = d.prepare("SELECT id, task FROM holds WHERE id > ? AND task IS NOT NULL AND length(task) > 0").all(fromId) as Array<{ id: number; task: string }>;
+  const rows = d.prepare("SELECT id, task FROM holds WHERE held = 1 AND id > ? AND task IS NOT NULL AND length(task) > 0").all(fromId) as Array<{ id: number; task: string }>;
   for (const row of rows) {
-    const hash = taskHash(row.task);
-    insert.run(hash, row.task);
+    const text = clipHoldTask(row.task);
+    if (!text) continue;
+    const hash = taskHash(text);
+    insert.run(hash, text);
     update.run(hash, row.id);
   }
 }
@@ -345,16 +375,45 @@ function settleNewRows(d: SqliteDb): void {
 }
 
 /**
- * Delete rows past their retention: an allowed call (`held = 0`) is kept `allowedRetentionDays`, a hold
- * `retentionDays`. 0 on either keeps those rows. Task text no remaining row points at goes with them, so the
- * dedup table does not grow past the rows that use it.
+ * Delete rows past their retention: an allowed call (`held = 0`) is kept `allowedRetentionDays` and capped at
+ * `maxAllowedRows` (preserving `regretted` rows so false-negative labels stay intact), and a hold is kept
+ * `retentionDays`. 0 on either retention disables pruning for that class.
  */
-function pruneHolds(d: SqliteDb, retentionDays: number, allowedRetentionDays: number): void {
+function pruneHolds(d: SqliteDb, retentionDays: number, allowedRetentionDays: number, maxAllowedRows = MAX_ALLOWED_ROWS): void {
   const now = Date.now();
-  let deleted = 0;
-  if (allowedRetentionDays > 0) deleted += Number(d.prepare("DELETE FROM holds WHERE held = 0 AND timestamp < ?").run(now - allowedRetentionDays * 86_400_000).changes ?? 0);
-  if (retentionDays > 0) deleted += Number(d.prepare("DELETE FROM holds WHERE held = 1 AND timestamp < ?").run(now - retentionDays * 86_400_000).changes ?? 0);
-  if (deleted > 0) d.exec("DELETE FROM hold_tasks WHERE hash NOT IN (SELECT task_hash FROM holds WHERE task_hash IS NOT NULL)");
+  if (allowedRetentionDays > 0) {
+    d.prepare("DELETE FROM holds WHERE held = 0 AND timestamp < ?").run(now - allowedRetentionDays * 86_400_000);
+    if (maxAllowedRows > 0) {
+      const row = d.prepare("SELECT COUNT(*) AS cnt FROM holds WHERE held = 0").get() as { cnt?: unknown } | undefined;
+      const count = Number(row?.cnt ?? 0) || 0;
+      if (count > maxAllowedRows) {
+        d.prepare(`
+          DELETE FROM holds WHERE id IN (
+            SELECT id FROM holds
+            WHERE held = 0 AND (outcome IS NULL OR outcome != 'regretted')
+            ORDER BY timestamp ASC, id ASC
+            LIMIT ?
+          )
+        `).run(count - maxAllowedRows);
+      }
+    }
+  }
+  if (retentionDays > 0) {
+    d.prepare("DELETE FROM holds WHERE held = 1 AND timestamp < ?").run(now - retentionDays * 86_400_000);
+  }
+}
+
+/**
+ * Remove `hold_tasks` rows not referenced by any held (`held = 1`) row (legacy allowed-only tasks and orphans).
+ * Checks read-only first so an already-clean database takes no write lock on startup.
+ */
+function cleanUnheldTasks(d: SqliteDb): void {
+  if (!tableColumns(d, "holds").has("held")) return;
+  const stale = d.prepare(
+    "SELECT 1 FROM hold_tasks WHERE hash NOT IN (SELECT task_hash FROM holds WHERE held = 1 AND task_hash IS NOT NULL) LIMIT 1",
+  ).get();
+  if (!stale) return;
+  d.exec("DELETE FROM hold_tasks WHERE hash NOT IN (SELECT task_hash FROM holds WHERE held = 1 AND task_hash IS NOT NULL)");
 }
 
 /**
@@ -375,35 +434,25 @@ function withoutWaiting<T>(d: SqliteDb, step: () => T): T | undefined {
   }
 }
 
-/** Free pages worth a VACUUM; below this the rewrite buys less than it delays the session start. */
-const VACUUM_MIN_FREE_PAGES = 256;
-
-/** Reclaim the pages the migration and the prune freed, once, and never make a session wait for the rewrite. */
-function vacuumWhenManyFreePages(d: SqliteDb): void {
-  try {
-    const free = Number((d.prepare("PRAGMA freelist_count").get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0);
-    if (free < VACUUM_MIN_FREE_PAGES) return;
-    withoutWaiting(d, () => d.exec("VACUUM"));
-  } catch (err) {
-    console.warn("pi-warden: could not read the hold log size:", err);
-  }
-}
-
 /**
- * Create the schema, migrate an older database once, settle the rows an older session wrote since the last start,
- * and prune past retention. The migration runs with the normal write timeout, because a write into a database the
- * migration has not reached yet fails; the settling, the prune, and the VACUUM skip a database another session
- * holds, and the next start runs them.
+ * Create the schema, migrate an older database once, settle rows an older session wrote since the last start,
+ * prune past retention, and drop unheld/orphaned `hold_tasks` rows. Startup never runs VACUUM because rewriting a
+ * large database blocks the event loop for seconds; SQLite's freelist reuses freed pages automatically.
  * `allowedRetentionDays` is how long a call that was not held is kept; held rows use `retentionDays`.
  */
-export async function initSchema(retentionDays = 365, dirs: HostDirs = defaultHostDirs(), allowedRetentionDays = 90): Promise<void> {
+export async function initSchema(
+  retentionDays = 365,
+  dirs: HostDirs = defaultHostDirs(),
+  allowedRetentionDays = 90,
+  maxAllowedRows = MAX_ALLOWED_ROWS,
+): Promise<void> {
   try {
     const d = await getDb(dirs);
     d.exec(HOLDS_SCHEMA);
     migrateHolds(d);
     withoutWaiting(d, () => settleNewRows(d));
-    withoutWaiting(d, () => pruneHolds(d, retentionDays, allowedRetentionDays));
-    vacuumWhenManyFreePages(d);
+    withoutWaiting(d, () => pruneHolds(d, retentionDays, allowedRetentionDays, maxAllowedRows));
+    withoutWaiting(d, () => cleanUnheldTasks(d));
   } catch (err: unknown) {
     const code = err && typeof err === "object" && "errcode" in err ? ` (errcode ${String((err as { errcode: number }).errcode)})` : "";
     console.warn(`pi-warden: hold database startup failed:${code}`, err);
@@ -534,17 +583,23 @@ export function toHoldRecord(
 // --- Recording ---
 
 /**
- * One row per judged call. Unsampled routine `allow` rows (`!held && level === "allow" && sampled === false`) are
- * skipped so holds.db does not bloat on unheld traffic. The task text goes into hold_tasks under its hash, once per
- * task, for persisted rows.
+ * One row per persisted call. Unsampled routine `allow` rows (`!held && level === "allow" && sampled === false`) are
+ * skipped so holds.db does not bloat on unheld traffic. Task text goes into `hold_tasks` (redacted, capped at
+ * `HOLD_TASK_MAX_CHARS`) for held (`held = 1`) rows only.
  */
 export async function recordHold(hold: HoldRecord, dirs: HostDirs = defaultHostDirs()): Promise<number> {
   if (!hold.held && hold.level === "allow" && hold.sampled === false) return -1;
   const d = await getDb(dirs);
   const root = canonicalProjectRoot(hold.projectRoot);
   const hash = signatureHash(hold.tool, hold.scores);
-  const taskKey = hold.task ? taskHash(hold.task) : null;
-  if (taskKey && hold.task) d.prepare("INSERT OR IGNORE INTO hold_tasks (hash, text) VALUES (?, ?)").run(taskKey, hold.task);
+  let taskKey: string | null = null;
+  if (hold.held && hold.task) {
+    const taskText = clipHoldTask(hold.task);
+    if (taskText) {
+      taskKey = taskHash(taskText);
+      d.prepare("INSERT OR IGNORE INTO hold_tasks (hash, text) VALUES (?, ?)").run(taskKey, taskText);
+    }
+  }
   const stmt = d.prepare(`
     INSERT INTO holds
     (timestamp, project_root, session_id, tool, signature_hash, command_preview,
