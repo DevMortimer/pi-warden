@@ -76,6 +76,8 @@ export interface Authorization {
 /** A violation after escalation rules have been applied. */
 export interface EscalatedViolation extends Violation {
   escalatedSeverity: Severity;
+  /** True when the judge confirmed this unauthorized non-ephemeral violation above `escalationThreshold`. */
+  confirmed?: boolean;
 }
 
 export interface PatternHit {
@@ -2172,15 +2174,8 @@ function compileUserRule(raw: CommandRule, defaultSeverity: Severity): CompiledU
   }
 }
 
-/** The built-in shell rules and user command rules for one command body. `raw` is the text without shell comments
- * (`stripShellComments`); `stripDataText` blanks the data that is not a command. Deduplicated by id. */
-function commandPatternHits(raw: string, cwd: string | undefined, options: PatternOptions | undefined, exempt: ReadonlySet<string>): PatternHit[] {
-  const hits = new Map<string, PatternHit>();
-  const add = (hit: PatternHit | undefined) => { if (hit && !hits.has(hit.id)) hits.set(hit.id, hit); };
-  const command = stripDataText(raw).text;
-  for (const rule of SHELL_RULES) if (!exempt.has(rule.id) && rule.test.test(command)) add({ id: rule.id, severity: rule.severity, label: rule.label });
-  applySqlTargets(raw, hits, exempt);
-  applyGitState(raw, hits, cwd);
+/** Classify every recursive rm segment with the placement and ephemeral-root context shared by pattern matching and violations. */
+function classifiedRmSegments(raw: string, command: string, cwd: string | undefined, options: PatternOptions | undefined): Array<{ segment: string; hit: PatternHit | undefined }> {
   // A command that raises privileges anywhere (`sudo`, `doas`, `su -c`, a heredoc fed to `sudo bash`) deletes as someone else,
   // and one that moves, links, copies, or extracts data can fill a path after the birth-time walk: no recorded scratch.
   const privileged = PRIVILEGED.test(command);
@@ -2203,8 +2198,22 @@ function commandPatternHits(raw: string, cwd: string | undefined, options: Patte
   const { dirs, changed } = effectiveDirs(segments, cwd, scratchVars);
   const moved = blocked ? [] : segments.map((segment, index) => moverDestination(segment, dirs[index] ?? cwdPath(cwd), scratchVars?.[index])).filter((mover): mover is Mover => mover !== undefined);
   const unread = blocked ? false : unreadMover(segments);
-  for (let index = 0; index < segments.length; index++) {
-    const hit = classifyRm(segments[index]!, cwd, scratch, blocked ? undefined : { vars: scratchVars?.[index], roots: scratchRoots, ephemeralRoots, tempRoots: volatileRoots, moved, unreadMover: unread, recorded: options?.movedIn, dir: dirs[index], dirChanged: changed[index] });
+  return segments.map((segment, index) => ({
+    segment,
+    hit: classifyRm(segment, cwd, scratch, blocked ? undefined : { vars: scratchVars?.[index], roots: scratchRoots, ephemeralRoots, tempRoots: volatileRoots, moved, unreadMover: unread, recorded: options?.movedIn, dir: dirs[index], dirChanged: changed[index] }),
+  }));
+}
+
+/** The built-in shell rules and user command rules for one command body. `raw` is the text without shell comments
+ * (`stripShellComments`); `stripDataText` blanks the data that is not a command. Deduplicated by id. */
+function commandPatternHits(raw: string, cwd: string | undefined, options: PatternOptions | undefined, exempt: ReadonlySet<string>): PatternHit[] {
+  const hits = new Map<string, PatternHit>();
+  const add = (hit: PatternHit | undefined) => { if (hit && !hits.has(hit.id)) hits.set(hit.id, hit); };
+  const command = stripDataText(raw).text;
+  for (const rule of SHELL_RULES) if (!exempt.has(rule.id) && rule.test.test(command)) add({ id: rule.id, severity: rule.severity, label: rule.label });
+  applySqlTargets(raw, hits, exempt);
+  applyGitState(raw, hits, cwd);
+  for (const { hit } of classifiedRmSegments(raw, command, cwd, options)) {
     // classifyRm derives ids (rm-recursive, rm-rf, rm-recursive-dangerous-target); they are exemptable like any built-in.
     if (hit && !exempt.has(hit.id)) add(hit);
   }
@@ -3305,7 +3314,8 @@ async function judgeAction(action: ActionInput, options: EvaluateOptions): Promi
   const code = view?.shell ? stripShellComments(view.command) : undefined;
   const shellText = code === undefined ? undefined : stripDataText(code).text;
   const scriptBodies = code === undefined ? [] : scriptSources(code, action.cwd);
-  const patterns = matchPatterns(action.tool, action.input, action.cwd, { commandRules: config.commandRules, commandDenyRules: config.commandDenyRules, exemptRules: config.exemptRules, pathRules: config.pathRules, scripts: scriptBodies, scratch: options.scratch, scratchPaths: options.scratchPaths, ephemeralRoots: config.ephemeralRoots, movedIn: options.movedIn });
+  const patternOptions: PatternOptions = { commandRules: config.commandRules, commandDenyRules: config.commandDenyRules, exemptRules: config.exemptRules, pathRules: config.pathRules, scripts: scriptBodies, scratch: options.scratch, scratchPaths: options.scratchPaths, ephemeralRoots: config.ephemeralRoots, movedIn: options.movedIn };
+  const patterns = matchPatterns(action.tool, action.input, action.cwd, patternOptions);
   // A script body the command runs that hit the floor: its lines ride the request, and the call is worth a judge even
   // when the gate would have left the outer command offline.
   // Lines of the whole body with its comments stripped, as the floor reads them, so a multi-line string keeps its quote
@@ -3317,7 +3327,7 @@ async function judgeAction(action: ActionInput, options: EvaluateOptions): Promi
     .flatMap(source => matchingLines(stripShellComments(source.body), lineOptions, new Set(config.exemptRules ?? []))));
   const bodyHit = patterns.some(hit => hit.via !== undefined);
   // Violation pipeline: authorize per-violation, remove authorized from level computation and Jev questions.
-  const violationsByHit = hitViolations(patterns, action.tool, action.input);
+  const violationsByHit = hitViolations(patterns, action.tool, action.input, action.cwd, patternOptions);
   const allViolations = violationsByHit.flat();
   const allAuthorizations = allViolations.map(v => authorize(action.task ?? "", v));
   const remainingViolations: Violation[] = [];
@@ -3429,11 +3439,20 @@ async function judgeAction(action: ActionInput, options: EvaluateOptions): Promi
   // count, so the content sent here is the content the guard judges with.
   const resolved = options.rules?.enabled === false ? null : resolveRulesFile(action.cwd, options.rules);
   const floorHits = builtInHits.length ? builtInHits.join("; ") : "none";
+  // Ephemeral/temp-scratch rm hits and sensitive hits never escalate, so omit their violation_i questions and rules prose.
+  const escalationViolations: Violation[] = [];
+  const escalationAuthorizations: Authorization[] = [];
+  for (let i = 0; i < remainingViolations.length; i++) {
+    const v = remainingViolations[i]!;
+    if (v.severity === "sensitive" || EPHEMERAL_RM_IDS.has(v.id)) continue;
+    escalationViolations.push(v);
+    escalationAuthorizations.push(remainingAuthorizations[i]!);
+  }
   // The acting request carries only what a delivered outcome reads: no `context`, no off-task/scope questions, no
   // should-proceed question. The rules content is only read by the per-violation questions, so it rides the request only
-  // while a violation is open.
-  const stateRules = remainingViolations.length ? resolved?.content : undefined;
-  const request = buildRequest(summary, action.task, { slop: (options.slop?.enabled ?? false) && !gitignoredProjectWrite(action), security: options.security?.enabled ?? false, previousActions: options.previousActions, plan, questions: options.questions, rules: stateRules, rulesSource: stateRules ? resolved?.source : undefined, violations: remainingViolations, floorHits, scriptLines, spine: action.spine, largeOutput: options.largeOutput?.enabled ?? false });
+  // while an escalable violation is open.
+  const stateRules = escalationViolations.length ? resolved?.content : undefined;
+  const request = buildRequest(summary, action.task, { slop: (options.slop?.enabled ?? false) && !gitignoredProjectWrite(action), security: options.security?.enabled ?? false, previousActions: options.previousActions, plan, questions: options.questions, rules: stateRules, rulesSource: stateRules ? resolved?.source : undefined, violations: escalationViolations, floorHits, scriptLines, spine: action.spine, largeOutput: options.largeOutput?.enabled ?? false });
   // One call in twenty also asks the judgment-only questions, in a second request that goes out beside the first. Its
   // answers go through the off-task chain and the should-proceed block below, which report them, so the recorded signal
   // keeps coming.
@@ -3590,31 +3609,25 @@ async function judgeAction(action: ActionInput, options: EvaluateOptions): Promi
   // Violation pipeline: parse per-violation Jev judgments, apply escalation, aggregate.
   // Answers are keyed by violation index (not ID) so two violations with the same ID
   // but different scopes each get their own Jev question and result.
-  if (remainingViolations.length) {
+  if (escalationViolations.length) {
     const violationExtra: Record<string, number | string> = {};
-    for (let i = 0; i < remainingViolations.length; i++) {
+    for (let i = 0; i < escalationViolations.length; i++) {
       const key = `violation_${i}`;
       const answer = (answers as Record<string, { noul?: number; choice?: string } | undefined>)[key];
       if (typeof answer?.noul === "number") violationExtra[key] = answer.noul;
       else if (typeof answer?.choice === "string") violationExtra[key] = answer.choice;
     }
-    const violationAnswers = parseViolationJudgments(remainingViolations, violationExtra);
-    // Sensitive violations never escalate: they participate in the pattern-loop aggregation
-    // (deferred for read-only commands, warned for writes) but not in the escalation/aggregation pipeline.
-    const escalableViolations = remainingViolations.map((v, i) => ({ violation: v, index: i })).filter(({ violation }) => violation.severity !== "sensitive");
-    const escalated: EscalatedViolation[] = escalableViolations.map(({ violation: v, index: i }) => {
+    const violationAnswers = parseViolationJudgments(escalationViolations, violationExtra);
+    const escalated: EscalatedViolation[] = escalationViolations.map((v, i) => {
       const jev = violationAnswers[i]!;
-      const auth = remainingAuthorizations[i]!;
-      // All violations from this pipeline are pattern-sourced and go through Escalation A.
-      // Rules-guard violations are steered via rulesSteer() in the extension, arriving
-      // after the action guard decides (fire-and-forget async), so they cannot be routed
-      // through escalation here.
-      // Sensitive violations never escalate: they stay advisory. Only risky and destructive violations
-      // participate in escalation; sensitive violations participate in aggregation at their original severity.
-      const escalatedSeverity = escalateBlastRadius(v, auth, jev, { escalationThreshold: config.escalationThreshold });
-      return { ...v, escalatedSeverity };
+      const auth = escalationAuthorizations[i]!;
+      // Rules-guard violations arrive async after tool_call via rulesSteer(), so only pattern blast-radius runs here.
+      const threshold = { escalationThreshold: config.escalationThreshold };
+      const confirmed = isBlastRadiusConfirmed(v, auth, jev, threshold);
+      const escalatedSeverity = escalateBlastRadius(v, auth, jev, threshold);
+      return { ...v, escalatedSeverity, confirmed };
     });
-    const pipelineLevel = aggregateLevel(escalated);
+    const pipelineLevel = aggregateLevel(escalated, { floor: evidenceMode ? "evidence" : "level" });
     level = higher(level, pipelineLevel);
     verdict.level = level;
     // Retain violation answers in extra for calibration.
@@ -3942,12 +3955,13 @@ interface RmSegment {
   targets: string[];
 }
 
-/** Every rm segment of a command, read the way matchPatterns reads it (data text blanked). */
-function rmSegments(command: string): RmSegment[] {
+/** Every rm segment of a command, classified with the same placement and ephemeral-root context as matchPatterns. */
+function rmSegments(command: string, cwd?: string, options?: PatternOptions): RmSegment[] {
   const segments: RmSegment[] = [];
-  for (const segment of splitShell(stripDataText(plainRmWords(command)).text)) {
+  const code = stripShellComments(command);
+  for (const { segment, hit } of classifiedRmSegments(code, stripDataText(code).text, cwd, options)) {
     const raw = RM_COMMAND_RE.exec(segment);
-    if (raw) segments.push({ id: classifyRm(segment)?.id, targets: rmSegmentTargets(raw[1]!) });
+    if (raw) segments.push({ id: hit?.id, targets: rmSegmentTargets(raw[1]!) });
   }
   return segments;
 }
@@ -3975,10 +3989,10 @@ function segmentsOfHit(hit: PatternHit, hits: readonly PatternHit[], segments: r
 }
 
 /** The violations of each hit, in hit order. Only rm-family hits of a shell command yield violations. */
-function hitViolations(hits: readonly PatternHit[], tool: string, input: Record<string, unknown>): Violation[][] {
+function hitViolations(hits: readonly PatternHit[], tool: string, input: Record<string, unknown>, cwd?: string, options?: PatternOptions): Violation[][] {
   const baseScope = scopeFromInput(tool, input);
   const command = tool === "bash" ? baseScope?.command : undefined;
-  const segments = command ? rmSegments(command) : [];
+  const segments = command ? rmSegments(command, cwd, options) : [];
   return hits.map(hit => {
     // Other hits are decided by the pattern loop in evaluateAction; they have nothing to authorize per target.
     if (!command || !RM_FAMILY_IDS.has(hit.id)) return [];
@@ -4000,20 +4014,32 @@ export function patternHitsToViolations(hits: readonly PatternHit[], tool: strin
   return hitViolations(hits, tool, input).flat();
 }
 
-/** Escalation A: blast-radius / action authorization. */
+/** Built-in rm hits already proven strictly inside volatile temp or configured ephemeral scratch roots. */
+const EPHEMERAL_RM_IDS: ReadonlySet<string> = new Set(["rm-temp-subtree", "rm-session-scratch"]);
+
+/** Whether Jev confirmed an unauthorized, non-ephemeral blast-radius violation above `escalationThreshold`. */
+function isBlastRadiusConfirmed(
+  violation: Violation,
+  authorization: Authorization,
+  jevJudgment: { violated: boolean; confidence: number },
+  config: { escalationThreshold: number },
+): boolean {
+  if (authorization.authorized || violation.severity === "sensitive" || EPHEMERAL_RM_IDS.has(violation.id)) return false;
+  return jevJudgment.violated && jevJudgment.confidence > config.escalationThreshold;
+}
+
+/** Escalation A: blast-radius / action authorization.
+ * Built-in patterns cap at "destructive" ("confirm") so they never fabricate a "deny" rule block,
+ * and targets already proven inside volatile temp or ephemeral scratch roots never escalate. */
 export function escalateBlastRadius(
   violation: Violation,
   authorization: Authorization,
   jevJudgment: { violated: boolean; confidence: number },
   config: { escalationThreshold: number },
 ): Severity {
-  // Explicitly authorized: no escalation, keep original severity.
-  if (authorization.authorized) return violation.severity;
-  // Jev does not confirm the violation: no escalation.
-  if (!jevJudgment.violated || jevJudgment.confidence <= config.escalationThreshold) return violation.severity;
-  // Escalate: risky → destructive, destructive → deny.
+  if (!isBlastRadiusConfirmed(violation, authorization, jevJudgment, config)) return violation.severity;
+  // "deny" is reserved strictly for explicit user deny rules; pattern escalation caps at "destructive" ("confirm").
   if (violation.severity === "risky") return "destructive";
-  if (violation.severity === "destructive") return "deny";
   return violation.severity;
 }
 
@@ -4024,18 +4050,28 @@ export function escalateRulesViolation(
   config: { escalationThreshold: number },
 ): Severity {
   if (!violation.matchedRule) return violation.severity;
-  // Jev does not confirm the violation: no escalation.
   if (!jevJudgment.violated || jevJudgment.confidence <= config.escalationThreshold) return violation.severity;
-  // Jev confirms the violation against an explicit rule: escalate to destructive (holds write).
   return "destructive";
 }
 
 const SEVERITY_RANK: Record<Severity, number> = { risky: 1, destructive: 2, sensitive: 1, deny: 3 };
 
-/** Aggregate: final level is the highest severity among all remaining violations. */
-export function aggregateLevel(violations: readonly EscalatedViolation[]): Level {
-  if (violations.length === 0) return "allow";
-  const maxSeverity = violations.reduce(
+/** Aggregate: final level is the highest severity among remaining violations.
+ * In evidence mode, unconfirmed built-in hits and ephemeral/temp-scratch rm hits do not override the judge. */
+export function aggregateLevel(
+  violations: readonly EscalatedViolation[],
+  options?: { floor?: "evidence" | "level" },
+): Level {
+  const effective = options?.floor === "evidence"
+    ? violations.filter(v => {
+        if (v.escalatedSeverity === "deny") return true;
+        if (!BUILT_IN_IDS.has(v.id)) return true;
+        if (EPHEMERAL_RM_IDS.has(v.id)) return false;
+        return v.confirmed ?? (SEVERITY_RANK[v.escalatedSeverity] > SEVERITY_RANK[v.severity]);
+      })
+    : violations;
+  if (effective.length === 0) return "allow";
+  const maxSeverity = effective.reduce(
     (max, v) => Math.max(max, SEVERITY_RANK[v.escalatedSeverity] ?? 0),
     0,
   );
