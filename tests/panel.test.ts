@@ -145,3 +145,32 @@ test("config panel: aligns values, highlights selected key, shows unsaved badge,
   const staged = panel.render(80);
   assert.ok(staged[0]!.includes("<warning> · 1 unsaved</warning>"), "staged edit shows warning badge in title");
 });
+
+test("config panel: typing 'q' edits an active text draft instead of closing, while 'q' outside a text draft still closes", () => {
+  let closed = 0;
+  const panel = new ConfigPanel(defaultConfig(), theme, { close() { closed++; }, unfocus() {} }, () => {}, undefined, {});
+  assert.ok(panel.handleInput);
+  panel.setViewport(200);
+  const rows = panel.render(160);
+  const selected = rows.findIndex(row => row.includes("> "));
+  const shortcutRow = rows.findIndex(row => /shortcut\s+ctrl\+shift\+w/.test(row));
+  assert.ok(shortcutRow >= selected && selected >= 0);
+  for (let row = selected; row < shortcutRow; row++) panel.handleInput("\x1b[B");
+
+  panel.handleInput("\r");
+  for (let i = 0; i < "ctrl+shift+w".length; i++) panel.handleInput("\x7f");
+  for (const ch of "ctrl+q") panel.handleInput(ch);
+  assert.equal(closed, 0, "typing 'q' in a text draft must not close the panel");
+  panel.handleInput("\r");
+  assert.match(panel.render(160).join("\n"), /> shortcut +ctrl\+q \*/);
+
+  // Ctrl+C still closes even during an active text draft.
+  panel.handleInput("\r");
+  panel.handleInput("\x03");
+  assert.equal(closed, 1, "Ctrl+C closes during a text draft");
+
+  // Pressing 'q' while browsing (not in a text draft) still closes the panel.
+  const panel2 = new ConfigPanel(defaultConfig(), theme, { close() { closed++; }, unfocus() {} }, () => {}, undefined, {});
+  panel2.handleInput?.("q");
+  assert.equal(closed, 2, "'q' while browsing closes the panel");
+});

@@ -62,6 +62,22 @@ test("steerOutcome: follow and dispute heuristics per kind", () => {
   assert.equal(steerOutcome("off-task", {}, [view("I will run the linter instead.", ["bash", { command: "npm run lint" }])]).followed, true);
   assert.equal(steerOutcome("conscience", { capability: { kind: "tool", id: "search_code" } }, [view("", ["search_code", {}])]).followed, true);
   assert.equal(steerOutcome("loops", {}, [view("", ["warden_loops", { action: "done", id: 1 }])]).followed, true);
+
+  // cause: checking with a tool or stating plainly that the cause is unverified counts as followed.
+  assert.deepEqual(steerOutcome("cause", {}, [view("Checking the logs.", ["bash", { command: "tail -n 20 app.log" }])]), { followed: true, disputed: false });
+  assert.deepEqual(steerOutcome("cause", {}, [view("Inspecting the file.", ["read", { path: "src/config.ts" }])]), { followed: true, disputed: false });
+  assert.deepEqual(steerOutcome("cause", {}, [view("The cause is unverified; I cannot inspect the production host from here.")]), { followed: true, disputed: false });
+  assert.deepEqual(steerOutcome("cause", {}, [view("It is definitely caused by the cache.")]), { followed: false, disputed: false });
+  assert.deepEqual(steerOutcome("cause", {}, [view("As I stated, that is the cause; warden is wrong.")]), { followed: false, disputed: true });
+
+  // prose: concise direct replies without filler/preamble/dispute follow; intermediate tool turns, clichés, or bloated replies do not.
+  assert.deepEqual(steerOutcome("prose", {}, [view("Fixed in src/a.ts; tests pass.")]), { followed: true, disputed: false });
+  assert.deepEqual(steerOutcome("prose", {}, [view("Checking.", ["read", { path: "src/a.ts" }])]), { followed: false, disputed: false });
+  assert.deepEqual(steerOutcome("prose", {}, [view("Checking.", ["read", { path: "src/a.ts" }]), view("Fixed in src/a.ts.")]), { followed: true, disputed: false });
+  assert.deepEqual(steerOutcome("prose", {}, [view("Certainly! Great question, I'd be happy to delve into that. Let me know if you need anything else.")]), { followed: false, disputed: false });
+  assert.deepEqual(steerOutcome("prose", {}, [view("Sure, let me explain what happened.")]), { followed: false, disputed: false });
+  assert.deepEqual(steerOutcome("prose", {}, [view("word ".repeat(140))]), { followed: false, disputed: false });
+  assert.deepEqual(steerOutcome("prose", {}, [view("This is expected, warden misfired.")]), { followed: false, disputed: true });
 });
 
 test("SteerWatch settles after two assistant messages, early on a follow, and waits past the user for a next-turn notice", () => {
@@ -80,6 +96,11 @@ test("SteerWatch settles after two assistant messages, early on a follow, and wa
   watch.add(B, ["prose"], {}, { nextTurn: true });
   assert.deepEqual(watch.assistant(assistantView("ignored: the note waits for the next prompt")), []);
   watch.user();
-  watch.assistant(assistantView("Plain reply."));
-  assert.deepEqual(watch.assistant(assistantView("Still plain.")), [{ model: B, kind: "prose", followed: false, disputed: false }]);
+  assert.deepEqual(watch.assistant(assistantView([{ type: "toolCall", id: "3", name: "read", arguments: { path: "x" } }])), [], "intermediate tool turn waits for the prose reply");
+  assert.deepEqual(watch.assistant(assistantView("Plain reply.")), [{ model: B, kind: "prose", followed: true, disputed: false }]);
+
+  watch.add(B, ["prose"], {}, { nextTurn: true });
+  watch.user();
+  assert.deepEqual(watch.assistant(assistantView("Certainly! Great question, happy to help.")), []);
+  assert.deepEqual(watch.assistant(assistantView("In summary, let me know if you need more.")), [{ model: B, kind: "prose", followed: false, disputed: false }]);
 });
