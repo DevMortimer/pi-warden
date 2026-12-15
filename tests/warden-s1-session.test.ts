@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ask, choice, noul, score, type Evaluation, type Questions, type SystemOneRequest, type TypeSafe } from "pi-typesafe";
 import { defaultConfig } from "../src/config.js";
+import { parseRules } from "../src/rules.js";
+import { buildTurnRequest } from "../src/turn-rules.js";
 import {
   ABSTENTION_HALF_BAND,
   ABSTENTION_REASON,
@@ -1062,4 +1064,74 @@ test("runPrewarmLoop does not fire /v1/prewarm if disabled or beginEvaluation ru
 
   assert.equal(resolveSignalAborted, true, "cancelling a background prewarm must abort an in-flight resolveEndpoint signal");
   assert.equal(fetchCalls, 0, "no /v1/prewarm fetch may fire after disable or beginEvaluation raced resolveEndpoint");
+});
+
+test("buildTurnRequest turn_* questions route statelessly and inactive trackers compact locally past N = 10,500 turns with 0 daemon calls", async () => {
+  // 1. Real buildTurnRequest (`turn_*` prefix from src/turn-rules.ts) matches isStandaloneRulesRequest and routes statelessly.
+  const parsed = parseRules("# No debug logs\nwhen: turn\nNever leave debug console.log calls in committed diffs.\n");
+  const turnReq = buildTurnRequest("Refactor parser", "diff --git a/src/a.ts b/src/a.ts\n+console.log('debug');\n", parsed);
+  assert.ok(Object.keys(turnReq.questions).every((k) => k.startsWith("turn_")));
+  assert.equal(isStandaloneRulesRequest(turnReq.state, turnReq.questions), true, "buildTurnRequest must match standalone rules routing");
+
+  const seen: Array<{ sid: string | null; body: Record<string, unknown> }> = [];
+  const mockFetch: FetchLike = async (_input, init) => {
+    const headers = new Headers(init?.headers);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    seen.push({ sid: headers.get("x-warden-session-id"), body });
+    const answers: Record<string, unknown> = {};
+    for (const qid of Object.keys((body.questions ?? {}) as Record<string, unknown>)) {
+      answers[qid] = { type: "choice", choice: "violation", confidence: 0.85, probabilities: { compliant: 0.08, violation: 0.85, not_applicable: 0.04, insufficient_context: 0.03 } };
+    }
+    return jsonResponse({ model: TEST_ENDPOINT.modelId, usage: { input_tokens: 90, output_tokens: 1 }, answers, s1: { cache_mode: "stateless" } });
+  };
+  const tracker = new WardenS1SessionTracker({
+    sessionId: "sess-turn-rules",
+    pinnedHeader: "Goal: refactor parser",
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: mockFetch,
+  });
+  tracker.appendTurn({ turnIndex: 1, role: "tool", tool: "read", text: "Unrelated transcript history" });
+  const judge = createWardenS1Judge({ sessionTracker: tracker, resolveEndpoint: async () => TEST_ENDPOINT, fetchImpl: mockFetch });
+  const res = await ask(judge, turnReq);
+  assert.equal(res.ok, true);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.sid, "sess-turn-rules:rules");
+  assert.equal(seen[0]!.body.stateless, true);
+  assert.equal(String(seen[0]!.body.state).includes("<turn"), false);
+  assert.ok(String(seen[0]!.body.state).includes("## task\nRefactor parser"));
+  assert.ok(String(seen[0]!.body.state).includes("## diff\n"));
+
+  // 2. Inactive tracker (`prewarmEnabled: false`) stays strictly bounded across N = 10,500 turns with 0 daemon calls.
+  let resolveCalls = 0;
+  let prewarmFetchCalls = 0;
+  const inactiveTracker = new WardenS1SessionTracker({
+    sessionId: "sess-inactive-10500",
+    pinnedHeader: "Goal: long read-only exploration session",
+    prewarmEnabled: false,
+    resolveEndpoint: async () => {
+      resolveCalls += 1;
+      return TEST_ENDPOINT;
+    },
+    fetchImpl: async () => {
+      prewarmFetchCalls += 1;
+      return jsonResponse({ ok: true });
+    },
+  });
+
+  const payload = "read src/module.ts output line ".repeat(14);
+  for (let i = 1; i <= 10_500; i++) {
+    inactiveTracker.appendTurn({ turnIndex: i, role: "tool", tool: "read", text: `turn ${i}: ${payload}` });
+    inactiveTracker.schedulePrewarm();
+  }
+
+  assert.equal(resolveCalls, 0, "inactive tracker compaction must never resolve daemon endpoint");
+  assert.equal(prewarmFetchCalls, 0, "inactive tracker must fire 0 /v1/prewarm or /v1/salience requests");
+  assert.ok(inactiveTracker.compactionCount > 0, `expected local compaction across 10,500 turns, got ${inactiveTracker.compactionCount}`);
+  assert.ok(inactiveTracker.totalTokens <= MAX_PREFIX_TOKENS, `totalTokens ${inactiveTracker.totalTokens} must stay <= ${MAX_PREFIX_TOKENS}`);
+  assert.ok(inactiveTracker.chunks.length < 1500, `chunks.length ${inactiveTracker.chunks.length} must stay bounded`);
+  assert.ok(inactiveTracker.prefixText.length < 700_000, `prefixText bytes ${inactiveTracker.prefixText.length} must stay bounded`);
+  assert.equal(inactiveTracker.chunks[0]?.pinned, true, "pinned Turn 0 header must survive local compactions");
+  for (const chunk of inactiveTracker.chunks.slice(0, 20)) {
+    assert.equal(inactiveTracker.prefixText.slice(chunk.charStart, chunk.charEnd), chunk.rendered);
+  }
 });

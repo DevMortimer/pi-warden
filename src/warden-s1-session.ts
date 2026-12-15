@@ -605,6 +605,83 @@ export class WardenS1SessionTracker {
     return run;
   }
 
+  private compactOneBlock(): number {
+    const pinned = this._chunks.filter((c) => c.pinned);
+    const currentUnpinned = this._chunks.filter((c) => !c.pinned);
+    if (currentUnpinned.length === 0) return 0;
+
+    const block: SessionChunk[] = [];
+    let blockTokens = 0;
+    for (const chunk of currentUnpinned) {
+      block.push(chunk);
+      blockTokens += chunk.tokens;
+      if (blockTokens >= this.compactUnpinnedBlockTokens) break;
+    }
+    const tail = currentUnpinned.slice(block.length);
+
+    const scored = block.map((chunk, pos) => ({
+      chunk,
+      pos,
+      score: chunk.salience ?? fallbackSalienceScore(chunk),
+    }));
+
+    const highSalience = scored
+      .filter((item) => item.score >= this.salienceKeepThreshold)
+      .sort((a, b) => (b.score - a.score) || (a.pos - b.pos));
+
+    const keptItems: typeof scored = [];
+    let keptTokens = 0;
+    for (const item of highSalience) {
+      if (keptTokens + item.chunk.tokens <= this.compactKeepBudgetTokens) {
+        keptItems.push(item);
+        keptTokens += item.chunk.tokens;
+      }
+    }
+
+    // Guarantee strict token reduction even when every chunk in a small block passes the salience threshold.
+    if (keptItems.length === block.length && block.length > 0) {
+      if (keptItems.length > 1) {
+        keptItems.pop();
+      } else if (tail.length === 0) {
+        return 0;
+      } else {
+        keptItems.length = 0;
+      }
+    }
+
+    keptItems.sort((a, b) => a.pos - b.pos);
+    const kept = keptItems.map((item) => item.chunk);
+    const droppedThisCycle = block.length - kept.length;
+    if (droppedThisCycle <= 0) return 0;
+
+    const cycleTokensBefore = this._totalTokens;
+    this.rebuildFromChunks([...pinned, ...kept, ...tail]);
+    this._needsRecheckpoint = true;
+    this._compactionCount += 1;
+    this._prewarmVersion += 1;
+    return this._totalTokens < cycleTokensBefore ? droppedThisCycle : 0;
+  }
+
+  private compactLocalSync(): CompactionResult {
+    const tokensBefore = this._totalTokens;
+    let totalDropped = 0;
+    let cycles = 0;
+    while (this._totalTokens > this.maxPrefixTokens && cycles < MAX_COMPACTION_ITERATIONS) {
+      const droppedThisCycle = this.compactOneBlock();
+      if (droppedThisCycle <= 0) break;
+      totalDropped += droppedThisCycle;
+      cycles += 1;
+    }
+    return {
+      compacted: cycles > 0,
+      cycles,
+      tokensBefore,
+      tokensAfter: this._totalTokens,
+      droppedCount: totalDropped,
+      keptCount: this._chunks.length,
+    };
+  }
+
   private async runCompaction(signal?: AbortSignal): Promise<CompactionResult> {
     const tokensBefore = this._totalTokens;
     let totalDropped = 0;
@@ -615,64 +692,10 @@ export class WardenS1SessionTracker {
       if (unpinned.length === 0) break;
 
       await this.refreshSalienceScores(signal);
-
-      const pinned = this._chunks.filter((c) => c.pinned);
-      const currentUnpinned = this._chunks.filter((c) => !c.pinned);
-      if (currentUnpinned.length === 0) break;
-
-      const block: SessionChunk[] = [];
-      let blockTokens = 0;
-      for (const chunk of currentUnpinned) {
-        block.push(chunk);
-        blockTokens += chunk.tokens;
-        if (blockTokens >= this.compactUnpinnedBlockTokens) break;
-      }
-      const tail = currentUnpinned.slice(block.length);
-
-      const scored = block.map((chunk, pos) => ({
-        chunk,
-        pos,
-        score: chunk.salience ?? fallbackSalienceScore(chunk),
-      }));
-
-      const highSalience = scored
-        .filter((item) => item.score >= this.salienceKeepThreshold)
-        .sort((a, b) => (b.score - a.score) || (a.pos - b.pos));
-
-      const keptItems: typeof scored = [];
-      let keptTokens = 0;
-      for (const item of highSalience) {
-        if (keptTokens + item.chunk.tokens <= this.compactKeepBudgetTokens) {
-          keptItems.push(item);
-          keptTokens += item.chunk.tokens;
-        }
-      }
-
-      // Guarantee strict token reduction even when every chunk in a small block passes the salience threshold.
-      if (keptItems.length === block.length && block.length > 0) {
-        if (keptItems.length > 1) {
-          keptItems.pop();
-        } else if (tail.length === 0) {
-          break;
-        } else {
-          keptItems.length = 0;
-        }
-      }
-
-      keptItems.sort((a, b) => a.pos - b.pos);
-      const kept = keptItems.map((item) => item.chunk);
-      const droppedThisCycle = block.length - kept.length;
+      const droppedThisCycle = this.compactOneBlock();
       if (droppedThisCycle <= 0) break;
-
-      const cycleTokensBefore = this._totalTokens;
-      this.rebuildFromChunks([...pinned, ...kept, ...tail]);
-      this._needsRecheckpoint = true;
-      this._compactionCount += 1;
-      this._prewarmVersion += 1;
       totalDropped += droppedThisCycle;
       cycles += 1;
-
-      if (this._totalTokens >= cycleTokensBefore) break;
     }
 
     return {
@@ -686,7 +709,7 @@ export class WardenS1SessionTracker {
   }
 
   private async refreshSalienceScores(signal?: AbortSignal): Promise<void> {
-    if (!this.resolveEndpoint) return;
+    if (!this.prewarmEnabled || !this.resolveEndpoint) return;
     let endpoint: WardenS1Endpoint | null | undefined;
     try {
       endpoint = await this.resolveEndpoint(signal);
@@ -744,9 +767,20 @@ export class WardenS1SessionTracker {
   }
 
   schedulePrewarm(): void {
-    if (!this.prewarmEnabled || !this.resolveEndpoint) return;
+    if (!this.prewarmEnabled || !this.resolveEndpoint) {
+      // Inactive sessions never send /v1/prewarm, but still compact locally once past maxPrefixTokens so heap stays bounded.
+      if (this._totalTokens > this.maxPrefixTokens) {
+        this.compactLocalSync();
+      }
+      return;
+    }
     if (this._chunks.length === 0 || this.isPrefixWarmed()) return;
-    if (this._activeEvalCount > 0) return;
+    if (this._activeEvalCount > 0) {
+      if (this._totalTokens > this.maxPrefixTokens) {
+        this.compactLocalSync();
+      }
+      return;
+    }
     this._prewarmDirty = true;
     if (this._prewarmInFlight !== null) {
       // Abort an older in-flight background prewarm so the daemon drops it before Metal execution and coalesces to the latest turns.
@@ -768,6 +802,9 @@ export class WardenS1SessionTracker {
 
   async prewarmNow(signal?: AbortSignal): Promise<PrewarmResult> {
     if (!this.prewarmEnabled || !this.resolveEndpoint) {
+      if (this._totalTokens > this.maxPrefixTokens) {
+        this.compactLocalSync();
+      }
       return { ok: true, skipped: true, prefixTokens: this._totalTokens };
     }
     if (this._chunks.length === 0 || this.isPrefixWarmed()) {
@@ -1000,7 +1037,8 @@ export function isStandaloneRulesRequest(state: unknown, questions: Questions): 
   for (const [qid, q] of entries) {
     if (q.type !== "choice") return false;
     if (qid === "which_edit") continue;
-    if (qid !== "rules" && !qid.startsWith("rule_") && !qid.startsWith("turn_rule_")) return false;
+    // Matches `rule_` / `rules` (`src/rules.ts`) and `TURN_QUESTION_PREFIX` (`turn_` in `src/turn-rules.ts`).
+    if (qid !== "rules" && !qid.startsWith("rule_") && !qid.startsWith("turn_")) return false;
     const crit = (q as { criteria?: unknown }).criteria;
     if (!crit || typeof crit !== "object" || Array.isArray(crit)) return false;
     const critObj = crit as Record<string, unknown>;
