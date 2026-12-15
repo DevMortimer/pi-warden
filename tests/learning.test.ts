@@ -11,7 +11,7 @@ const testDir = mkdtempSync(join(tmpdir(), "pi-warden-learn-"));
 // A nested folder that does not exist yet: the database must create its own directory.
 process.env.PI_WARDEN_DB = join(testDir, "nested", "pi-warden", "holds.db");
 
-const { initSchema, recordHold, recordOutcome, toHoldRecord, querySmartHistory, queryHoldsForProject, calculateSmartConfidence, shouldSkipHold, signatureHash, canonicalProjectRoot } = await import("../src/learning.js");
+const { initSchema, recordHold, recordOutcome, toHoldRecord, querySmartHistory, queryHoldsForProject, calculateSmartConfidence, shouldSkipHold, signatureHash, canonicalProjectRoot, clipHoldTask, HOLD_TASK_MAX_CHARS } = await import("../src/learning.js");
 
 after(() => {
   rmSync(testDir, { recursive: true, force: true });
@@ -544,7 +544,7 @@ test("recordHold writes the session id, and the task text lands once in hold_tas
   });
 });
 
-test("a row of a call that was not held keeps its judge data and drops the summary", async () => {
+test("a row of a call that was not held keeps its judge data and drops task text and summary", async () => {
   await withOwnDatabase(async (dirs, file) => {
     await initSchema(0, dirs, 0);
     await recordHold(row(false, Date.now(), "session-abc"), dirs);
@@ -556,9 +556,8 @@ test("a row of a call that was not held keeps its judge data and drops the summa
     assert.deepEqual(JSON.parse(String(allowed.reasons)), ["irreversible 0.5"], "an allowed row keeps the reasons");
     assert.equal(allowed.plan, "check the suite", "an allowed row keeps the agent's plan");
     const tasks = d.prepare("SELECT hash, text FROM hold_tasks").all() as Array<{ hash: string; text: string }>;
-    assert.equal(tasks.length, 1, "the task text is stored once for an allowed call too");
-    assert.equal(tasks[0]!.text, "run the tests");
-    assert.equal(allowed.task_hash, tasks[0]!.hash, "the allowed row points at it");
+    assert.equal(tasks.length, 0, "an allowed call writes no row into hold_tasks");
+    assert.equal(allowed.task_hash, null, "an allowed row stores no task_hash");
     for (const column of ["context_summary", "agent_reason"]) {
       assert.equal(allowed[column], null, `${column} is not stored for an allowed call`);
     }
@@ -580,7 +579,7 @@ test("the prune keeps a hold for retentionDays and an allowed call for allowedRe
     const rows = d.prepare("SELECT id FROM holds ORDER BY id").all() as Array<{ id: number }>;
     assert.deepEqual(rows.map(entry => entry.id), [keptHold, keptAllowed], `the allowed row past 90 days and the hold past 365 are gone (dropped ${droppedAllowed}, ${droppedHold})`);
     const texts = (d.prepare("SELECT text FROM hold_tasks ORDER BY text").all() as Array<{ text: string }>).map(entry => entry.text);
-    assert.deepEqual(texts, ["run the tests", "the kept allowed call's task"], "the prune keeps the text a remaining row points at, an allowed row included, and drops the rest");
+    assert.deepEqual(texts, ["run the tests"], "the prune keeps only task text referenced by remaining held rows");
     d.close();
   });
 });
@@ -644,7 +643,7 @@ test("an older database keeps its columns, moves the task text once, and settles
     const allowed = d.prepare("SELECT task_hash, task, input_summary, prediction, preceding_actions, plan, context_summary, scores, reasons, agent_reason, outcome FROM holds WHERE held = 0").get() as Record<string, unknown>;
     assert.equal(allowed.outcome, "accepted", "an allowed row keeps its outcome");
     assert.equal((d.prepare("SELECT COUNT(*) AS total FROM holds WHERE task IS NOT NULL OR input_summary IS NOT NULL OR prediction IS NOT NULL OR preceding_actions IS NOT NULL").get() as { total: number }).total, 0, "the task text is moved out of every row, not copied");
-    assert.equal(allowed.task_hash, tasks[0]!.hash, "the allowed row points at the task text too");
+    assert.equal(allowed.task_hash, null, "an allowed row does not store a task_hash");
     assert.equal(allowed.plan, "plan text", "an allowed row keeps the agent's plan");
     assert.equal(JSON.parse(String(allowed.scores)).irreversible, 0.5, "an allowed row keeps the judge scores");
     assert.equal(JSON.parse(String(allowed.reasons))[0], "irreversible 0.5", "an allowed row keeps the reasons");
@@ -775,10 +774,10 @@ test("a row an older version writes after the migration is settled at the next s
     assert.equal(heldRow.context_summary, "context text", "a held row keeps its summary");
     assert.equal(heldRow.agent_reason, "agent reason", "and the agent reason");
     const tasks = d.prepare("SELECT hash, text FROM hold_tasks").all() as Array<{ hash: string; text: string }>;
-    assert.equal(tasks.length, 1, "the shared task text is stored once");
+    assert.equal(tasks.length, 1, "only held task text is stored once");
     assert.equal(tasks[0]!.text, "an older session's turn");
-    assert.equal(allowed.task_hash, tasks[0]!.hash, "the allowed row points at the stored task text");
-    assert.equal(heldRow.task_hash, tasks[0]!.hash, "the held row points at it too");
+    assert.equal(allowed.task_hash, null, "the allowed row keeps no task_hash");
+    assert.equal(heldRow.task_hash, tasks[0]!.hash, "the held row points at the stored task text");
     assert.equal((d.prepare("SELECT value FROM hold_meta WHERE key = 'settled_id'").get() as { value: number }).value, 2, "the start remembers the highest id it settled");
     d.close();
 
@@ -787,17 +786,20 @@ test("a row an older version writes after the migration is settled at the next s
     assert.equal(history.exact.length, 1, "the new reader finds the held row the older session wrote");
     assert.equal(history.exact[0]!.task, "an older session's turn", "and reads its task text through hold_tasks");
 
-    // A row the older session writes after that start waits for the next one.
-    write(false, "the next turn");
+    // A row the older session writes after that start waits for the next one: allowed drops task text, held moves it.
+    write(false, "the next allowed turn");
+    write(true, "the next held turn");
     const before = new DatabaseSync(file, { readOnly: true });
-    assert.equal((before.prepare("SELECT task FROM holds ORDER BY id DESC LIMIT 1").get() as { task: string }).task, "the next turn", "the row is written with its text, as the older session writes it");
+    assert.equal((before.prepare("SELECT task FROM holds WHERE id = 3").get() as { task: string }).task, "the next allowed turn", "the row is written with its text, as the older session writes it");
     before.close();
     await initSchema(0, dirs, 0);
     const after = new DatabaseSync(file, { readOnly: true });
-    assert.equal((after.prepare("SELECT task FROM holds WHERE id = 3").get() as { task: string | null }).task, null, "the next start settles it");
-    assert.equal((after.prepare("SELECT value FROM hold_meta WHERE key = 'settled_id'").get() as { value: number }).value, 3, "and moves the mark past it");
-    assert.equal((after.prepare("SELECT COUNT(*) AS total FROM hold_tasks").get() as { total: number }).total, 2, "its task text lands in hold_tasks");
-    assert.equal((after.prepare("SELECT task_hash IS NOT NULL AS has_hash FROM holds WHERE id = 3").get() as { has_hash: number }).has_hash, 1, "and the row points at it");
+    assert.equal((after.prepare("SELECT task FROM holds WHERE id = 3").get() as { task: string | null }).task, null, "the next start clears the allowed row's task");
+    assert.equal((after.prepare("SELECT task_hash FROM holds WHERE id = 3").get() as { task_hash: string | null }).task_hash, null, "the allowed row gets no task_hash");
+    assert.equal((after.prepare("SELECT task FROM holds WHERE id = 4").get() as { task: string | null }).task, null, "the held row's legacy task column is cleared");
+    assert.equal((after.prepare("SELECT value FROM hold_meta WHERE key = 'settled_id'").get() as { value: number }).value, 4, "and moves the mark past both rows");
+    assert.equal((after.prepare("SELECT COUNT(*) AS total FROM hold_tasks").get() as { total: number }).total, 2, "only the held row's task text lands in hold_tasks");
+    assert.equal((after.prepare("SELECT task_hash IS NOT NULL AS has_hash FROM holds WHERE id = 4").get() as { has_hash: number }).has_hash, 1, "and the held row points at it");
     assert.equal((after.prepare("SELECT task_hash FROM holds WHERE id = 2").get() as { task_hash: string }).task_hash, tasks[0]!.hash, "the held row the first start settled is left alone");
     after.close();
   });
@@ -815,7 +817,7 @@ test("a start while another session holds the database settles nothing, and the 
     const lining = new DatabaseSync(file);
     lining.exec("PRAGMA busy_timeout = 0");
     lining.exec("BEGIN IMMEDIATE");
-    oldRow(lining, { at: Date.now(), project: "/old/project", hash, task: "written while the lock is held", held: false });
+    oldRow(lining, { at: Date.now(), project: "/old/project", hash, task: "written while the lock is held", held: true });
     await initSchema(0, dirs, 0);
     assert.equal((lining.prepare("SELECT task FROM holds ORDER BY id DESC LIMIT 1").get() as { task: string }).task, "written while the lock is held", "the start leaves the row alone while another session holds the database");
     lining.exec("COMMIT");
@@ -824,7 +826,7 @@ test("a start while another session holds the database settles nothing, and the 
     await initSchema(0, dirs, 0);
     const d = new DatabaseSync(file, { readOnly: true });
     assert.equal((d.prepare("SELECT task FROM holds ORDER BY id DESC LIMIT 1").get() as { task: string | null }).task, null, "the next start settles it");
-    assert.equal((d.prepare("SELECT task_hash IS NOT NULL AS has_hash FROM holds ORDER BY id DESC LIMIT 1").get() as { has_hash: number }).has_hash, 1, "its task text is in hold_tasks and the row points at it");
+    assert.equal((d.prepare("SELECT task_hash IS NOT NULL AS has_hash FROM holds ORDER BY id DESC LIMIT 1").get() as { has_hash: number }).has_hash, 1, "the held row's task text is in hold_tasks and the row points at it");
     d.close();
   });
 });
@@ -901,7 +903,159 @@ test("recordHold skips unsampled allow rows while persisting held, warn, deny, a
     const holdsCount = (d.prepare("SELECT COUNT(*) AS cnt FROM holds").get() as { cnt: number }).cnt;
     assert.equal(holdsCount, 3, "only sampled allow, warn, and held rows were inserted");
     const tasks = (d.prepare("SELECT text FROM hold_tasks ORDER BY text").all() as Array<{ text: string }>).map(r => r.text);
-    assert.deepEqual(tasks, ["held task", "sampled allow task", "warn task"], "unsampled allow task was not inserted into hold_tasks");
+    assert.deepEqual(tasks, ["held task"], "only held = 1 rows write task text into hold_tasks");
     d.close();
   });
+});
+
+test("clipHoldTask redacts secrets and caps at 4,096 chars without splitting UTF-16 surrogate pairs", async () => {
+  const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const boundary = "a".repeat(HOLD_TASK_MAX_CHARS - 1) + "🚀" + "z".repeat(200);
+  const clipped = clipHoldTask(boundary);
+  assert.equal(clipped.length, HOLD_TASK_MAX_CHARS - 1, "backs up before a surrogate pair straddling the 4096 boundary");
+  assert.equal(loneSurrogate.test(clipped), false, "never leaves an unpaired high surrogate");
+
+  const exactFit = "a".repeat(HOLD_TASK_MAX_CHARS - 2) + "🚀" + "tail";
+  const clippedFit = clipHoldTask(exactFit);
+  assert.equal(clippedFit.length, HOLD_TASK_MAX_CHARS);
+  assert.ok(clippedFit.endsWith("🚀"), "keeps a complete surrogate pair that ends exactly at 4096");
+  assert.equal(loneSurrogate.test(clippedFit), false);
+
+  await withOwnDatabase(async (dirs, file) => {
+    await initSchema(0, dirs, 0);
+    const hugeWithSecret = "deploy with token=sk-live-secret1234567890 " + "x".repeat(12_000);
+    await recordHold({ ...row(false, Date.now()), level: "warn", task: hugeWithSecret }, dirs);
+    await recordHold({ ...row(false, Date.now()), level: "allow", sampled: true, task: hugeWithSecret }, dirs);
+    await recordHold({ ...row(true, Date.now()), task: hugeWithSecret }, dirs);
+    const d = new DatabaseSync(file, { readOnly: true });
+    const tasks = d.prepare("SELECT text FROM hold_tasks").all() as Array<{ text: string }>;
+    assert.equal(tasks.length, 1, "zero hold_tasks rows for held = 0 calls; one row for held = 1");
+    assert.equal(tasks[0]!.text.length, HOLD_TASK_MAX_CHARS, "held task text is capped at 4,096 chars");
+    assert.equal(tasks[0]!.text.includes("sk-live-secret1234567890"), false, "secrets in task text are redacted");
+    assert.ok(tasks[0]!.text.includes("[redacted]"), "secret placeholder is stored");
+    d.close();
+  });
+});
+
+test("initSchema cleans legacy held = 0 and orphaned hold_tasks rows without running startup VACUUM", async () => {
+  await withOwnDatabase(async (dirs, file) => {
+    await initSchema(0, dirs, 0);
+    const d = new DatabaseSync(file);
+    const insertTask = d.prepare("INSERT INTO hold_tasks (hash, text) VALUES (?, ?)");
+    const insertHold = d.prepare(`
+      INSERT INTO holds (timestamp, project_root, tool, signature_hash, command_preview, task_hash, scores, level, held, reasons)
+      VALUES (?, '/legacy/proj', 'bash', 'sig', 'cmd', ?, '{"irreversible":0.1,"reasons":[]}', 'allow', ?, '[]')
+    `);
+    const now = Date.now();
+    // Seed enough large legacy allowed-only tasks to free hundreds of pages when cleaned.
+    for (let i = 0; i < 60; i++) {
+      const hash = `allow-only-${i}`;
+      insertTask.run(hash, `allowed task ${i} ` + "p".repeat(20_000));
+      insertHold.run(now - i, hash, 0);
+    }
+    insertTask.run("orphan-hash", "orphaned task " + "q".repeat(10_000));
+    insertTask.run("shared-hash", "shared turn task");
+    insertHold.run(now, "shared-hash", 0);
+    insertHold.run(now, "shared-hash", 1);
+    insertTask.run("held-only-hash", "held only task");
+    insertHold.run(now, "held-only-hash", 1);
+    d.close();
+
+    await initSchema(0, dirs, 0);
+
+    const after = new DatabaseSync(file, { readOnly: true });
+    const remaining = (after.prepare("SELECT hash, text FROM hold_tasks ORDER BY hash").all() as Array<{ hash: string; text: string }>).map(r => r.hash);
+    assert.deepEqual(remaining, ["held-only-hash", "shared-hash"], "allowed-only and orphaned tasks are removed while shared and held-only tasks stay");
+    const freelist = (after.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count;
+    assert.ok(freelist > 0, "startup skips blocking VACUUM and leaves freed pages on the SQLite freelist for reuse");
+    after.close();
+  });
+});
+
+test("initSchema caps excess held = 0 rows while preserving held = 1 and regretted rows", async () => {
+  await withOwnDatabase(async (dirs, file) => {
+    await initSchema(0, dirs, 0);
+    const now = Date.now();
+    for (let i = 0; i < 10; i++) {
+      const id = await recordHold({ ...row(false, now - (20 - i) * 1000), level: "warn" }, dirs);
+      await recordOutcome(id, "accepted", dirs);
+    }
+    for (let i = 0; i < 2; i++) {
+      const id = await recordHold({ ...row(false, now - (30 - i) * 1000), level: "warn" }, dirs);
+      await recordOutcome(id, "regretted", dirs);
+    }
+    for (let i = 0; i < 3; i++) {
+      await recordHold(row(true, now - (40 - i) * 1000), dirs);
+    }
+
+    await initSchema(365, dirs, 90, 5);
+
+    const stats = await holdStats("/retention/project", dirs);
+    assert.equal(stats.held, 3, "held rows stay intact");
+    assert.equal(stats.allowed, 5, "allowed rows are capped at maxAllowedRows");
+    assert.equal(stats.regretted, 2, "regretted allowed rows are preserved over older routine allowed rows");
+    assert.equal(stats.accepted, 3, "newest non-regretted allowed rows fill the remaining budget");
+  });
+});
+
+test("composite indexes accelerate querySmartHistory and holdStats over 10,000 allowed rows (EXPLAIN QUERY PLAN)", async () => {
+  await withOwnDatabase(async (dirs, file) => {
+    await initSchema(0, dirs, 0);
+    const d = new DatabaseSync(file);
+    const insertHold = d.prepare(`
+      INSERT INTO holds (timestamp, project_root, tool, signature_hash, command_preview, task_hash, scores, level, held, reasons, outcome)
+      VALUES (?, ?, ?, ?, 'cmd', ?, ?, ?, ?, ?, ?)
+    `);
+    const now = Date.now();
+    d.exec("BEGIN");
+    for (let i = 0; i < 10_000; i++) {
+      insertHold.run(now - i * 10, i % 2 === 0 ? "/bench/a" : "/bench/b", "bash", `sig-${i % 50}`, null, '{"irreversible":0.1,"reasons":[]}', "allow", 0, "[]", "accepted");
+    }
+    const sig = signatureHash("bash", { irreversible: 0.9, reasons: ["destructive:rm-rf"] });
+    for (let i = 0; i < 20; i++) {
+      insertHold.run(now - i * 100, "/bench/a", "bash", sig, null, '{"irreversible":0.9,"reasons":["destructive:rm-rf"]}', "confirm", 1, '["destructive:rm-rf"]', "declined");
+    }
+    d.exec("COMMIT");
+
+    const planText = (sql: string, ...params: Array<string | number>) =>
+      (d.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>).map(r => r.detail).join(" | ");
+
+    const similarPlan = planText(`
+      SELECT t.text AS task, h.plan, h.outcome, h.scores, h.agent_reason, h.timestamp
+      FROM holds h LEFT JOIN hold_tasks t ON t.hash = h.task_hash
+      WHERE h.tool = ? AND h.held = 1
+      AND ABS(CAST(json_extract(h.scores, '$.irreversible') AS REAL) - ?) < 0.2
+      ORDER BY h.timestamp DESC LIMIT 10
+    `, "bash", 0.9);
+    assert.match(similarPlan, /idx_holds_held_tool_ts/, `similar query must use idx_holds_held_tool_ts: ${similarPlan}`);
+    assert.doesNotMatch(similarPlan, /TEMP B-TREE FOR ORDER BY/, `similar query must not sort in temp B-tree: ${similarPlan}`);
+
+    const sameReasonPlan = planText(`
+      SELECT t.text AS task, h.plan, h.outcome, h.scores, h.agent_reason, h.timestamp
+      FROM holds h LEFT JOIN hold_tasks t ON t.hash = h.task_hash
+      WHERE h.held = 1 AND h.reasons LIKE ?
+      ORDER BY h.timestamp DESC LIMIT 10
+    `, "%destructive%");
+    assert.match(sameReasonPlan, /idx_holds_held_tool_ts/, `sameReason query must use idx_holds_held_tool_ts: ${sameReasonPlan}`);
+
+    const statsPlan = planText(`
+      SELECT COUNT(*) AS total FROM holds WHERE project_root = ? AND held = 1
+    `, "/bench/a");
+    assert.match(statsPlan, /idx_holds_project_held/, `holdStats query must use idx_holds_project_held: ${statsPlan}`);
+    d.close();
+
+    const history = await querySmartHistory("bash", { irreversible: 0.9, reasons: ["destructive:rm-rf"] }, "/bench/a", dirs);
+    assert.equal(history.similar.length, 10);
+    assert.equal(history.sameReason.length, 10);
+    const stats = await holdStats("/bench/a", dirs);
+    assert.equal(stats.held, 20);
+    assert.equal(stats.allowed, 5_000);
+  });
+});
+
+test("canonicalProjectRoot normalizes trailing slashes and keeps its cache bounded", () => {
+  assert.equal(canonicalProjectRoot("/non-git-path/project/"), "/non-git-path/project");
+  for (let i = 0; i < 600; i++) {
+    assert.equal(canonicalProjectRoot(`/non-git-cache-probe/p-${i}`), `/non-git-cache-probe/p-${i}`);
+  }
 });

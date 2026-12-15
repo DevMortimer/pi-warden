@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { readRulesLog, RuleClearTracker, RulesLog, rulesLogPath, RULES_LOG_MAX_RECORDS, trimRecords } from "../src/rules-log.js";
 import type { RuleRecord } from "../src/rules-log.js";
@@ -197,4 +199,59 @@ test("RulesLog records elapsedMs when present on the verdict", async () => {
   await log.flush();
   const [entry] = await readRulesLog(path);
   assert.equal(entry?.elapsedMs, 137);
+});
+
+test("rulesLogPath unifies linked git worktrees and readRulesLog merges legacy raw-worktree logs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-warden-rules-wt-"));
+  const agentDir = join(root, "agent");
+  const dirs = { agentDir, configDirName: ".pi" };
+  const mainRepo = join(root, "main-repo");
+  const wt1 = join(root, "wt-one");
+  const wt2 = join(root, "wt-two");
+  try {
+    await mkdir(mainRepo, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, stdio: "pipe" });
+    await writeFile(join(mainRepo, "README.md"), "# repo\n");
+    execFileSync("git", ["add", "README.md"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["worktree", "add", wt1, "-b", "branch-one"], { cwd: mainRepo, stdio: "pipe" });
+    execFileSync("git", ["worktree", "add", wt2, "-b", "branch-two"], { cwd: mainRepo, stdio: "pipe" });
+    const sub = join(wt1, "packages", "web");
+    await mkdir(sub, { recursive: true });
+
+    const pMain = rulesLogPath(mainRepo, dirs);
+    const pWt1 = rulesLogPath(wt1, dirs);
+    const pWt2 = rulesLogPath(wt2, dirs);
+    const pSub = rulesLogPath(sub, dirs);
+    assert.equal(pWt1, pMain, "worktree 1 resolves to the main repository rules log");
+    assert.equal(pWt2, pMain, "worktree 2 resolves to the identical rules log");
+    assert.equal(pSub, pMain, "subdirectory inside a worktree resolves to the identical rules log");
+    assert.equal(rulesLogPath("/work/plain/", dirs), rulesLogPath("/work/plain", dirs), "non-git paths normalize via resolve()");
+    assert.notEqual(rulesLogPath("/work/plain", dirs), pMain);
+
+    // Seed a legacy raw-worktree log written before canonical worktree unification.
+    const legacyHash = createHash("sha256").update(wt1).digest("hex").slice(0, 12);
+    const legacyPath = join(dirname(pMain), `${legacyHash}.jsonl`);
+    assert.notEqual(legacyPath, pMain);
+    await mkdir(dirname(legacyPath), { recursive: true });
+    const legacyRec = record({ at: new Date(NOW - 5000).toISOString(), session: "old-s", id: "legacy-rule", name: "Legacy Rule", violation: 0.85, finding: true });
+    await writeFile(legacyPath, `${JSON.stringify(legacyRec)}\n`);
+
+    const beforeCanonical = await readRulesLog(rulesLogPath(wt1, dirs));
+    assert.deepEqual(beforeCanonical.map(item => item.id), ["legacy-rule"], "reads legacy raw-worktree records before any canonical write");
+
+    // New writes from either worktree land in the shared canonical log.
+    const log1 = new RulesLog(wt1, "s1", { path: rulesLogPath(wt1, dirs) });
+    const log2 = new RulesLog(wt2, "s2", { path: rulesLogPath(wt2, dirs) });
+    log1.record(verdict("src/a.ts", score("rule-wt1", "Rule WT1", 0.2)), 0.7, NOW);
+    log2.record(verdict("src/b.ts", score("rule-wt2", "Rule WT2", 0.9)), 0.7, NOW + 1000);
+    await Promise.all([log1.flush(), log2.flush()]);
+
+    const merged = await readRulesLog(rulesLogPath(wt1, dirs));
+    assert.deepEqual(merged.map(item => item.id), ["legacy-rule", "rule-wt1", "rule-wt2"], "merges legacy worktree records with unified canonical records chronologically");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

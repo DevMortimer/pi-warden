@@ -5,6 +5,7 @@ import { writeFileAtomic } from "./atomic.js";
 import { userConfigPath } from "./config.js";
 import type { HostDirs } from "./host-dirs.js";
 import { defaultHostDirs } from "./host-dirs.js";
+import { canonicalProjectRoot } from "./learning.js";
 
 import type { RuleOutcome, RuleScore, RulesVerdict } from "./rules.js";
 
@@ -81,10 +82,45 @@ const isRuleRecord = (value: unknown): value is RuleRecord => {
     && (record.elapsedMs === undefined || typeof record.elapsedMs === "number");
 };
 
-/** The log file for a project: the working directory's hash keeps two projects apart without naming either. */
-export function rulesLogPath(cwd: string, dirs: HostDirs = defaultHostDirs()): string {
-  const project = createHash("sha256").update(cwd).digest("hex").slice(0, 12);
+const MAX_LEGACY_KEYS = 128;
+const MAX_LEGACY_PER_KEY = 16;
+const legacyRulesPaths = new Map<string, Set<string>>();
+
+function rawRulesLogPath(projectKey: string, dirs: HostDirs = defaultHostDirs()): string {
+  const project = createHash("sha256").update(projectKey).digest("hex").slice(0, 12);
   return join(dirname(userConfigPath(dirs)), "rules", `${project}.jsonl`);
+}
+
+function rememberLegacyRulesPath(canonicalPath: string, legacyPath: string): void {
+  if (canonicalPath === legacyPath) return;
+  let known = legacyRulesPaths.get(canonicalPath);
+  if (known) {
+    legacyRulesPaths.delete(canonicalPath);
+  } else {
+    if (legacyRulesPaths.size >= MAX_LEGACY_KEYS) {
+      const oldest = legacyRulesPaths.keys().next().value;
+      if (oldest !== undefined) legacyRulesPaths.delete(oldest);
+    }
+    known = new Set<string>();
+  }
+  if (!known.has(legacyPath) && known.size >= MAX_LEGACY_PER_KEY) {
+    const oldest = known.values().next().value;
+    if (oldest !== undefined) known.delete(oldest);
+  }
+  known.add(legacyPath);
+  legacyRulesPaths.set(canonicalPath, known);
+}
+
+/**
+ * The log file for a project: linked git worktrees normalize to their main repository checkout via
+ * `canonicalProjectRoot`, while non-git directories keep hashing `resolve(cwd)` so two projects stay apart without
+ * naming either. Any differing legacy raw-`cwd` path is remembered for fallback reads.
+ */
+export function rulesLogPath(cwd: string, dirs: HostDirs = defaultHostDirs()): string {
+  const canonical = canonicalProjectRoot(cwd);
+  const target = rawRulesLogPath(canonical, dirs);
+  if (canonical !== cwd) rememberLegacyRulesPath(target, rawRulesLogPath(cwd, dirs));
+  return target;
 }
 
 /** Keep the newest `max` lines, dropping the oldest. */
@@ -231,15 +267,7 @@ export class RulesLog {
   }
 }
 
-/** Reads this project's records; a missing file is an empty log and a torn line is skipped. */
-export async function readRulesLog(path: string): Promise<RuleRecord[]> {
-  let text: string;
-  try {
-    text = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
+function parseRulesLogText(text: string): RuleRecord[] {
   const records: RuleRecord[] = [];
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -248,7 +276,44 @@ export async function readRulesLog(path: string): Promise<RuleRecord[]> {
       if (isRuleRecord(value)) records.push(value);
     } catch {
       // A torn final line from an interrupted write is skipped.
+      continue;
     }
   }
   return records;
+}
+
+async function readSingleRulesLog(path: string, failOpen: boolean): Promise<RuleRecord[]> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if (failOpen) {
+      console.warn(`pi-warden: could not read legacy rules log ${path}:`, error instanceof Error ? error.message : String(error));
+      return [];
+    }
+    throw error;
+  }
+  return parseRulesLogText(text);
+}
+
+export interface ReadRulesLogOptions {
+  /** Legacy raw-worktree log paths to merge chronologically with `path`. */
+  fallbackPaths?: readonly string[];
+}
+
+/** Reads this project's records (merging any legacy raw-worktree fallback logs); a missing file is an empty log and a torn line is skipped. */
+export async function readRulesLog(path: string, options: ReadRulesLogOptions = {}): Promise<RuleRecord[]> {
+  const primary = await readSingleRulesLog(path, false);
+  const fallbacks = new Set<string>();
+  for (const extra of options.fallbackPaths ?? []) if (extra && extra !== path) fallbacks.add(extra);
+  for (const remembered of legacyRulesPaths.get(path) ?? []) if (remembered !== path) fallbacks.add(remembered);
+  if (!fallbacks.size) return primary;
+  const legacy: RuleRecord[] = [];
+  for (const fallback of fallbacks) {
+    const rows = await readSingleRulesLog(fallback, true);
+    if (rows.length) legacy.push(...rows);
+  }
+  if (!legacy.length) return primary;
+  return [...legacy, ...primary].sort((a, b) => a.at.localeCompare(b.at));
 }
