@@ -360,6 +360,10 @@ before(async () => {
 });
 
 beforeEach(async () => {
+  // Fast mock-fetch tests can record a trace entry and finish within 1 ms; advance past that millisecond before filtering.
+  await _testFlushWrites();
+  const prevMs = Date.now();
+  while (Date.now() <= prevMs) await new Promise(resolve => setTimeout(resolve, 1));
   testStartedAt = Date.now();
   traceSession = undefined;
   // Tests that point the trace at their own directory delete the variable afterwards, so every test sets it again.
