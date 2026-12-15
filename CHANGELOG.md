@@ -8,6 +8,17 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.5
+
+### Fixed
+
+- **Linear-time secret redaction and detection on large outputs:** Replaced unanchored URL-credential, `Authorization`, PEM, credential-assignment, and wrapper-stripping regular expressions in `src/redact.ts` with linear-time scanners and anchored matchers, cutting worst-case 200 KB runtime from 20–125 seconds to under 5 ms while preserving full scheme and unified-diff (`+`/`-`) parity.
+- **Automatic dependency bootstrap in `npm run check`:** Running `npm run check` in a bare checkout or fresh git worktree without `node_modules/` now automatically runs `npm ci --no-audit --no-fund` before `typecheck`, `build`, and `test` (set `PI_WARDEN_NO_AUTO_INSTALL=1` to fail fast instead), with zero extra work when dependencies are already installed.
+
+### Changed
+
+- **PR release-bump CI validation and tracked `pre-push` guard:** Added `scripts/check-pr-release.mjs` to the `pull_request` CI workflow so PRs that bump `package.json` keep `package-lock.json` and `CHANGELOG.md` in sync, include non-release changes, and end with a standalone `chore: version bump to X.Y.Z` commit (while contributor and draft PRs without a bump continue to pass), and tracked `scripts/pre-push-guard.sh` to block accidental direct pushes to `main`.
+
 ## 2.21.4
 
 ### Added
