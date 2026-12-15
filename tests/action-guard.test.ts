@@ -539,7 +539,27 @@ test("ephemeralRoots allows writes and warns on rm -rf inside scratch subtrees w
         { config: cfg },
       );
       assert.equal(verdict.level, "warn", `${command} should warn, got ${verdict.level}: ${verdict.reasons.join("; ")}`);
+
+      // Under floor: "evidence" with a low irreversible judge score, ephemeral cleanups allow cleanly without violation_i escalation.
+      const j = stubJudge();
+      j.next = { irreversible: 0.02, mutates: 0.9 };
+      const judged = await evaluateAction(
+        { tool: "bash", input: { command }, cwd: process.cwd(), task: "clean up run artifacts" },
+        { config: cfg, judge: j },
+      );
+      assert.equal(judged.level, "allow", `${command} should allow under floor:evidence with irreversible=0.02, got ${judged.level}: ${judged.reasons.join("; ")}`);
+      assert.equal("violation_0" in j.requests[0]!.questions, false, `${command} sends no violation_0 question`);
     }
+
+    // Volatile /tmp subtree cleanup also allows cleanly under floor:evidence with low irreversible.
+    const tmpJudge = stubJudge();
+    tmpJudge.next = { irreversible: 0.02, mutates: 0.9 };
+    const judgedTmp = await evaluateAction(
+      { tool: "bash", input: { command: "rm -rf /tmp/pw-test" }, cwd: process.cwd(), task: "clean temp dir" },
+      { config: cfg, judge: tmpJudge },
+    );
+    assert.equal(judgedTmp.level, "allow");
+    assert.equal("violation_0" in tmpJudge.requests[0]!.questions, false);
 
     // Forbid-before-allow: ephemeral root itself, non-ephemeral paths, credentials, and cwd inside /tmp still hold.
     for (const [command, runCwd] of [
