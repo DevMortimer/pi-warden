@@ -8,6 +8,13 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.0
+
+### Added
+
+- Opt-in interactive `/warden status menu` (overview of protection, session activity, and full diagnostic browser) and `/warden status full` (direct 5-section diagnostic picker) with keyboard navigation, single-`Esc` exit from `status full`, `ctx.signal` cancellation, and lazy one-time Warden-S1 discovery hint consumption when `Diagnostics` opens; plain `/warden status` keeps its single scrollback diagnostic report unchanged. (#240)
+- `ConfigPanel` aligns key and value columns across top-level and nested settings, highlights the selected key in accent color, moves the mode label into the header, and shows a `· N unsaved` warning badge when edits are staged. (#240)
+
 ## 2.20.2
 
 ### Fixed
