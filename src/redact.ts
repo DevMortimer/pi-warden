@@ -11,16 +11,102 @@ const CREDENTIAL_KEYS = /(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|cli
  */
 const VALUE_AMPERSAND = String.raw`&(?![a-z_][\w.-]*=|&|\s|$)`;
 
+/**
+ * Anchored credential-key name: lookbehind prevents restarting mid-identifier, and atomic lookaheads prevent O(N^2)
+ * backtracking on repeated key names (`tokentokentoken...`) with no assignment operator or value.
+ */
+function credentialKeyName(operator: string): string {
+  return String.raw`(?<![a-z0-9_-])(?=[a-z0-9_-]+${operator})(?=[a-z0-9_-]*?(?:${CREDENTIAL_KEYS}))[a-z0-9_-]+`;
+}
+
+/** Fast precheck so 200 KB inputs without any credential key name skip the lookbehind-anchored assignment regexes. */
+const HAS_CREDENTIAL_KEY = new RegExp(CREDENTIAL_KEYS, "i");
+
+/** PEM private key block; forbidding nested `-----BEGIN ` keeps unclosed headers O(N) instead of O(N^2). */
+const PEM_PRIVATE_KEY_SOURCE = String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[^-]|-(?!----BEGIN ))*?-----END [A-Z ]*PRIVATE KEY-----`;
+const REDACT_PEM_PRIVATE_KEY = new RegExp(PEM_PRIVATE_KEY_SOURCE, "g");
+const REDACT_QUOTED_CREDENTIAL = new RegExp(`(${credentialKeyName(String.raw`\s*[=:]`)}\\s*[=:]\\s*)(["'])[^"'\\n]*\\2`, "gi");
+const REDACT_UNQUOTED_CREDENTIAL = new RegExp(`(${credentialKeyName(String.raw`\s*[=:]`)}\\s*[=:]\\s*["']?)((?:[^\\s"'&;]|${VALUE_AMPERSAND})+)`, "gi");
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90);
+}
+
+function isSchemeChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 43 || code === 45 || code === 46;
+}
+
+function isWhitespaceAt(text: string, index: number, code: number): boolean {
+  if (code <= 32) return code === 32 || (code >= 9 && code <= 13);
+  return code >= 160 && /\s/.test(text[index]!);
+}
+
+/**
+ * Single-pass O(N) scan for `<scheme>://<user>:<pass>@` anchored on `://` rather than an unanchored scheme regex
+ * (which backtracks O(N^2) on long alphanumeric runs) or a negative lookbehind (which misses unified diff lines like
+ * `+https://user:pass@host` because `+` and `-` are valid scheme characters).
+ */
+function scanUrlCredentials(text: string): Array<{ authStart: number; passStart: number; atIndex: number }> {
+  const matches: Array<{ authStart: number; passStart: number; atIndex: number }> = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const sep = text.indexOf("://", pos);
+    if (sep === -1) break;
+    // Walk backward across scheme chars; `:` and `/` are not scheme chars, so scans never cross an earlier `://`.
+    let hasSchemeLetter = false;
+    for (let i = sep - 1; i >= 0; i--) {
+      const code = text.charCodeAt(i);
+      if (!isSchemeChar(code)) break;
+      if (isAsciiLetter(code)) hasSchemeLetter = true;
+    }
+    const authStart = sep + 3;
+    let colon = -1;
+    let j = authStart;
+    while (j < text.length) {
+      const code = text.charCodeAt(j);
+      if (code === 64 || code === 47 || isWhitespaceAt(text, j, code)) break; // `@`, `/`, or whitespace
+      if (code === 58 && colon === -1) colon = j; // first `:` separates user from password
+      j++;
+    }
+    if (hasSchemeLetter && j < text.length && text.charCodeAt(j) === 64 && colon > authStart && colon + 1 < j) {
+      matches.push({ authStart, passStart: colon + 1, atIndex: j });
+      pos = j + 1;
+    } else if (j < text.length && text.charCodeAt(j) === 47 && j > authStart && text.charCodeAt(j - 1) === 58) {
+      // Stopped at `/` right after `:`, which may begin a nested `://` (e.g. `http://a://u:p@host`).
+      pos = j - 1;
+    } else {
+      pos = j + 1;
+    }
+  }
+  return matches;
+}
+
+/** Any scheme, not just http(s): database and broker URLs (`postgres://`, `mysql://`, `redis://`, `amqp://`) carry passwords too. */
+function redactUrlCredentials(text: string): string {
+  const matches = scanUrlCredentials(text);
+  if (matches.length === 0) return text;
+  const parts: string[] = [];
+  let last = 0;
+  for (const match of matches) {
+    parts.push(text.slice(last, match.authStart), REPLACEMENT);
+    last = match.atIndex;
+  }
+  parts.push(text.slice(last));
+  return parts.join("");
+}
+
 /** Best-effort credential scrubbing for text that leaves the machine. Ordered: multi-token shapes before bare tokens. */
-const RULES: Array<[RegExp, string]> = [
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, REPLACEMENT],
-  [/(authorization\s*[:=]\s*)(?:basic|bearer|token)?\s*\S+/gi, `$1${REPLACEMENT}`],
+const RULES: Array<[RegExp, string] | ((text: string) => string)> = [
+  (text) => (text.includes("-----BEGIN ") && text.includes("-----END ") ? text.replace(REDACT_PEM_PRIVATE_KEY, REPLACEMENT) : text),
+  // Keep `\s+` inside the optional scheme group so `authorization:` + trailing spaces cannot backtrack O(N^2).
+  [/(authorization\s*[:=]\s*)(?:(?:basic|bearer|token)\s+)?\S+/gi, `$1${REPLACEMENT}`],
   [/\b(bearer\s+)\S+/gi, `$1${REPLACEMENT}`],
   // Quoted values can hold spaces (passphrases), so a quoted value is redacted whole before the unquoted rule.
-  [new RegExp(`((?:${CREDENTIAL_KEYS})[a-z0-9_-]*\\s*[=:]\\s*)(["'])[^"'\\n]*\\2`, "gi"), `$1$2${REPLACEMENT}$2`],
-  [new RegExp(`((?:${CREDENTIAL_KEYS})[a-z0-9_-]*\\s*[=:]\\s*["']?)((?:[^\\s"'&;]|${VALUE_AMPERSAND})+)`, "gi"), `$1${REPLACEMENT}`],
-  // Any scheme, not just http(s): database and broker URLs (postgres://, mysql://, redis://, amqp://) carry passwords too.
-  [/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, `$1${REPLACEMENT}@`],
+  (text) => {
+    if ((!text.includes("=") && !text.includes(":")) || !HAS_CREDENTIAL_KEY.test(text)) return text;
+    return text.replace(REDACT_QUOTED_CREDENTIAL, `$1$2${REPLACEMENT}$2`).replace(REDACT_UNQUOTED_CREDENTIAL, `$1${REPLACEMENT}`);
+  },
+  redactUrlCredentials,
   [/\bsk-[A-Za-z0-9_-]{8,}/g, REPLACEMENT],
   [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, REPLACEMENT],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, REPLACEMENT],
@@ -32,7 +118,7 @@ const RULES: Array<[RegExp, string]> = [
 
 export function redact(text: string): string {
   let out = text;
-  for (const [pattern, replacement] of RULES) out = out.replace(pattern, replacement);
+  for (const rule of RULES) out = typeof rule === "function" ? rule(out) : out.replace(rule[0], rule[1]);
   return out;
 }
 
@@ -43,7 +129,7 @@ export function redact(text: string): string {
 
 /** Token shapes that are a credential by construction. */
 const TOKEN_SHAPES: RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  new RegExp(PEM_PRIVATE_KEY_SOURCE, "g"),
   // Exclude owner/repo slug segments (`sk-owner/repo`, `owner/sk-repo`) while keeping standalone keys and URL query values.
   /(?<![A-Za-z0-9._/-])\bsk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-]|\/[A-Za-z0-9._-])/g,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g,
@@ -58,14 +144,13 @@ const ASSIGN_OP = String.raw`(?:(?<![!<>=])=(?![=>])|(?<!:):(?![:=]))`;
 /** Backslash allowed inside a value except before JSON-escaped line breaks, tabs, or quotes (`\n`, `\r`, `\t`, `\"`, `\'`). */
 const VALUE_ESCAPE = String.raw`\\(?![nrt"'])`;
 /** `api_key=value`, `PASSWORD: value`: a credential-key name assigned a value on the same line. */
-const CREDENTIAL_ASSIGNMENT = new RegExp(`(?:${CREDENTIAL_KEYS})[a-z0-9_-]*[ \\t]*${ASSIGN_OP}[ \\t]*["']?((?:[^\\s"'&;,\\\\)]|${VALUE_AMPERSAND}|${VALUE_ESCAPE})+)`, "gi");
+const CREDENTIAL_ASSIGNMENT = new RegExp(`${credentialKeyName(`[ \\t]*${ASSIGN_OP}`)}[ \\t]*${ASSIGN_OP}[ \\t]*["']?((?:[^\\s"'&;,\\\\)]|${VALUE_AMPERSAND}|${VALUE_ESCAPE})+)`, "gi");
 const HEADER_VALUE = String.raw`((?:[^\s"'\\]|${VALUE_ESCAPE})+)`;
 /** Assignments and headers whose value must still look like a secret. */
 const ASSIGNMENTS: RegExp[] = [
   CREDENTIAL_ASSIGNMENT,
   new RegExp(`authorization[ \\t]*${ASSIGN_OP}[ \\t]*(?:(?:basic|bearer|token)[ \\t]+)?${HEADER_VALUE}`, "gi"),
   new RegExp(`\\bbearer[ \\t]+${HEADER_VALUE}`, "gi"),
-  /[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:([^\s/@]+)@/gi,
 ];
 /**
  * Code that follows `key =` or `key: value` in a source file, not a credential value: a call or an index on a
@@ -133,6 +218,32 @@ function isCodeExpression(value: string, depth = 0): boolean {
 /** Words that sit after `secret:` in code and docs. */
 const NOT_VALUES = new Set(["boolean", "string", "number", "object", "any", "unknown", "null", "undefined", "true", "false", "none", "nil", "void", "never", "required", "optional", "redacted", "hidden", "masked", "omitted", "unset", "missing", "empty", "changeme", "example", "placeholder", "password", "secret", "token", "value", "text", "str", "int", "bytes", "yes", "no", "on", "off", "auto", "default", "bearer", "basic", "env", "process", "os", "environ", "config", "settings", "input", "output", "prompt"]);
 
+const LEADING_WRAP = "`\"'([{<";
+const TRAILING_WRAP = "`\"')]}>.,;";
+const QUOTE_WRAP = "`\"'";
+const TRAIL_PUNCT = ".,;";
+
+/** Linear wrapper strip: unanchored end-of-string alternation (`/[.,;]+$/g`) backtracks O(N^2) on long runs before a tail char. */
+function stripOuter(value: string, leading: string, trailing: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && leading.includes(value[start]!)) start++;
+  while (end > start && trailing.includes(value[end - 1]!)) end--;
+  return value.slice(start, end);
+}
+
+function stripCodeWrapper(raw: string): string {
+  let start = 0;
+  let end = raw.length;
+  while (start < end && QUOTE_WRAP.includes(raw[start]!)) start++;
+  if (end > start && QUOTE_WRAP.includes(raw[end - 1]!)) {
+    while (end > start && QUOTE_WRAP.includes(raw[end - 1]!)) end--;
+  } else if (end > start && TRAIL_PUNCT.includes(raw[end - 1]!)) {
+    while (end > start && TRAIL_PUNCT.includes(raw[end - 1]!)) end--;
+  }
+  return raw.slice(start, end);
+}
+
 /**
  * A value shape, not a name: at least 8 characters, not a type word or placeholder (`<redacted>`, `***`, `REDACTED`,
  * `xxxx`), not a plain number (`19415506`, `19,415,506`), not an identifier or expression in code (`findSecrets(text)`,
@@ -142,17 +253,17 @@ const NOT_VALUES = new Set(["boolean", "string", "number", "object", "any", "unk
  */
 export function looksLikeSecretValue(value: string): boolean {
   const raw = value.trim();
+  const text = stripOuter(raw, LEADING_WRAP, TRAILING_WRAP);
+  if (text.length < 8 || text.length > 512) return false;
   if (/^<[^<>]*>$/.test(raw)) return false; // an angle-bracket placeholder: <redacted>, <...>, <sk-live-token>
   if (/\\[nrt]/.test(raw)) return false; // JSON-escaped line breaks or tabs belong to serialized prose, not credentials
   // Check code expressions before stripping brackets/parens so balanced indexes (`prompt_ids[1:]`) keep their closing `]`.
-  const codeCandidate = raw.replace(/^[`"']+|[`"']+$|[.,;]+$/g, "");
+  const codeCandidate = stripCodeWrapper(raw);
   if (isCodeExpression(codeCandidate)) return false;
   if (codeCandidate.startsWith("[") && !codeCandidate.includes("]")) {
     const firstElement = codeCandidate.slice(1).trim();
     if (isCodeIdentifier(firstElement) || isCodeExpression(firstElement)) return false;
   }
-  const text = raw.replace(/^[`"'([{<]+|[`"')\]}>.,;]+$/g, "");
-  if (text.length < 8 || text.length > 512) return false;
   const lower = text.toLowerCase();
   if (NOT_VALUES.has(lower)) return false;
   if (/^[$%<\[{*]|^(?:process|os|env|settings|config|secrets?|vault|keychain|import\.meta)\.|^\$?\{|^\*+$|^x+$|^(?:your|my|the|a|an)[-_ ]/i.test(text)) return false;
@@ -195,7 +306,25 @@ function hasSequenceRun(text: string, min = SEQUENCE_RUN): boolean {
 
 /** One unit repeated to fill the value (`abcabcabc`) or three or fewer distinct characters (`aaaa1111`). */
 function isRepetitive(text: string): boolean {
-  return new Set(text.toLowerCase()).size <= 3 || /^(.{1,4})\1+$/.test(text.toLowerCase());
+  const lower = text.toLowerCase();
+  const seen = new Set<string>();
+  for (const ch of lower) {
+    seen.add(ch);
+    if (seen.size > 3) break;
+  }
+  if (seen.size <= 3) return true;
+  for (let period = 1; period <= 4; period++) {
+    if (lower.length < period * 2 || lower.length % period !== 0) continue;
+    let repeated = true;
+    for (let i = period; i < lower.length; i++) {
+      if (lower.charCodeAt(i) !== lower.charCodeAt(i - period)) {
+        repeated = false;
+        break;
+      }
+    }
+    if (repeated) return true;
+  }
+  return false;
 }
 
 /**
@@ -205,7 +334,7 @@ function isRepetitive(text: string): boolean {
  * and announcing them costs the user a steer per read. Judged from the value alone, in the offline pattern layer.
  */
 export function syntheticish(value: string): boolean {
-  const text = value.trim().replace(/^[`"'([{<]+|[`"')]}>.,;]+$/g, "");
+  const text = stripOuter(value.trim(), LEADING_WRAP, TRAILING_WRAP);
   if (!text) return false;
   const lower = text.toLowerCase();
   if (SYNTHETIC_MARKERS.some(marker => lower.includes(marker))) return true;
@@ -301,8 +430,25 @@ export function partitionSecrets(secrets: readonly string[], text?: string, shar
 /** The credential-shaped values in `text`, deduplicated. Empty when the text only talks about credentials. */
 export function findSecrets(text: string): string[] {
   const found = new Set<string>();
-  for (const shape of TOKEN_SHAPES) for (const match of text.matchAll(shape)) found.add(match[0]);
-  for (const rule of ASSIGNMENTS) for (const match of text.matchAll(rule)) if (match[1] && looksLikeSecretValue(match[1])) found.add(match[1]);
+  const checked = new Set<string>();
+  const recordIfSecret = (value: string): void => {
+    if (!value || checked.has(value)) return;
+    checked.add(value);
+    if (looksLikeSecretValue(value)) found.add(value);
+  };
+  const hasPem = text.includes("-----BEGIN ") && text.includes("-----END ");
+  for (let i = 0; i < TOKEN_SHAPES.length; i++) {
+    if (i === 0 && !hasPem) continue;
+    for (const match of text.matchAll(TOKEN_SHAPES[i]!)) found.add(match[0]);
+  }
+  const hasCredAssign = (text.includes("=") || text.includes(":")) && HAS_CREDENTIAL_KEY.test(text);
+  for (const rule of ASSIGNMENTS) {
+    if (rule === CREDENTIAL_ASSIGNMENT && !hasCredAssign) continue;
+    for (const match of text.matchAll(rule)) if (match[1]) recordIfSecret(match[1]);
+  }
+  for (const match of scanUrlCredentials(text)) {
+    recordIfSecret(text.slice(match.passStart, match.atIndex));
+  }
   return [...found];
 }
 
