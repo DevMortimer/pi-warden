@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { test } from "node:test";
-import { findSecrets, looksLikeSecretValue, maskSecrets, partitionSecrets, redact } from "../src/redact.js";
+import { findSecrets, looksLikeSecretValue, maskSecrets, partitionSecrets, redact, syntheticish } from "../src/redact.js";
 
 test("placeholders, plain numbers, and code identifiers are not credentials; a real-shaped key still is", () => {
   // Three outputs from real sessions that each earned a false credential notice.
@@ -343,4 +344,115 @@ test("field code expressions, version pins, owner/repo slugs, and JSON-escaped p
     assert.ok(res.masked >= 1, `${label} must be masked`);
     assert.equal(res.text.includes(raw), false, `${label} must not leak raw credential`);
   }
+});
+
+test("URL credential redaction and detection preserve parity across schemes, boundaries, and multi-URL lines", () => {
+  // Split password fixtures so secret scanners do not mistake test inputs for live credentials.
+  const passA = ["s3cr3t", "Pass9"].join("");
+  const passB = ["k9X2mQ", "7vLp4"].join("");
+  const colonPass = ["p4ss:", "w0rd9X"].join("");
+
+  const positive: Array<[string, string, string, string]> = [
+    ["postgres scheme", `postgres://alice:${passA}@db.internal:5432/app`, "postgres://[redacted]@db.internal:5432/app", passA],
+    ["mysql scheme", `mysql://root:${passA}@127.0.0.1:3306/app`, "mysql://[redacted]@127.0.0.1:3306/app", passA],
+    ["redis in parens", `(redis://app:${passB}@cache)`, "(redis://[redacted]@cache)", passB],
+    ["amqp scheme", `amqp://guest:${passA}@mq.internal:5672/%2f`, "amqp://[redacted]@mq.internal:5672/%2f", passA],
+    ["mongodb+srv with query", `mongodb+srv://admin:${passA}@cluster0.example.net/app?retryWrites=true`, "mongodb+srv://[redacted]@cluster0.example.net/app?retryWrites=true", passA],
+    ["custom scheme with dot and hyphen", `custom.scheme-1://svc:${passB}@host/path`, "custom.scheme-1://[redacted]@host/path", passB],
+    ["quoted html href", `href="https://u:${passA}@example.com/v1?q=1"`, 'href="https://[redacted]@example.com/v1?q=1"', passA],
+    ["assignment delimiter", `url=https://user:${passA}@host`, "url=https://[redacted]@host", passA],
+    ["angle brackets", `<https://user:${passA}@host>`, "<https://[redacted]@host>", passA],
+    ["colon-prefixed jdbc url", `jdbc:postgresql://user:${passA}@host:5432/db`, "jdbc:postgresql://[redacted]@host:5432/db", passA],
+    ["unified diff added line", `+https://user:${passA}@host/db`, "+https://[redacted]@host/db", passA],
+    ["unified diff removed line", `-postgres://admin:${passB}@db.internal:5432/app`, "-postgres://[redacted]@db.internal:5432/app", passB],
+    ["password containing colon", `https://user:${colonPass}@example.com`, "https://[redacted]@example.com", colonPass],
+    ["nested scheme separator", `http://a://user:${passA}@host`, "http://a://[redacted]@host", passA],
+  ];
+
+  for (const [label, input, expectedRedact, password] of positive) {
+    assert.equal(redact(input), expectedRedact, `${label}: redact`);
+    assert.deepEqual(findSecrets(input), [password], `${label}: findSecrets`);
+    const masked = maskSecrets(input);
+    assert.equal(masked.masked, 1, `${label}: maskSecrets count`);
+    assert.equal(masked.text.includes(password), false, `${label}: maskSecrets hides password`);
+  }
+
+  const multi = `postgres://alice:${passA}@db1:5432/a and "https://bob:${passB}@api.example.com/b?x=1"`;
+  assert.equal(redact(multi), 'postgres://[redacted]@db1:5432/a and "https://[redacted]@api.example.com/b?x=1"');
+  assert.deepEqual(findSecrets(multi).sort(), [passA, passB].sort());
+  const maskedMulti = maskSecrets(multi);
+  assert.equal(maskedMulti.masked, 2);
+  assert.equal(maskedMulti.text.includes(passA), false);
+  assert.equal(maskedMulti.text.includes(passB), false);
+
+  for (const benign of [
+    "https://example.com/path/with@sign:and:colons",
+    "https://user:@example.com",
+    `https://:${passA}@example.com`,
+    `123://user:${passA}@host`,
+    `://user:${passA}@host`,
+    "git clone git@github.com:owner/repo.git",
+  ]) {
+    assert.equal(redact(benign), benign, `unchanged: ${benign}`);
+    assert.deepEqual(findSecrets(benign), [], `no secret: ${benign}`);
+  }
+});
+
+test("redact, findSecrets, and maskSecrets stay linear on 50 KB and 200 KB adversarial inputs", () => {
+  // Warm up regex compilation before timing assertions.
+  redact("https://u:p@example.com token=abc123DEF456");
+  findSecrets("https://u:p@example.com token=abc123DEF456");
+  maskSecrets("https://u:p@example.com token=abc123DEF456");
+
+  // Generous per-call ceiling avoids flakes under parallel test load while catching any O(N^2) regression immediately.
+  const runSuite = (size: number, budgetMs: number): void => {
+    const cases: Array<{ name: string; input: string; expectedRedact: string }> = [
+      { name: "continuous alnum", input: "a".repeat(size), expectedRedact: "a".repeat(size) },
+      { name: "harmless URL + alnum", input: `https://example.com ${"a".repeat(size)}`, expectedRedact: `https://example.com ${"a".repeat(size)}` },
+      { name: "unclosed http://user: + alnum", input: `http://user:${"a".repeat(size)}`, expectedRedact: `http://user:${"a".repeat(size)}` },
+      { name: "http:// + repeated a:", input: `http://${"a:".repeat(size / 2)}`, expectedRedact: `http://${"a:".repeat(size / 2)}` },
+      { name: "token= + repeated aB", input: `token=${"aB".repeat(size / 2)}`, expectedRedact: "token=[redacted]" },
+      { name: "Bearer + repeated a", input: `Bearer ${"a".repeat(size)}`, expectedRedact: "Bearer [redacted]" },
+      { name: "authorization: + spaces", input: `authorization:${" ".repeat(size)}`, expectedRedact: `authorization:${" ".repeat(size)}` },
+      { name: "repeated token without =", input: "token".repeat(size / 5), expectedRedact: "token".repeat(size / 5) },
+      { name: "repeated token with =", input: `${"token".repeat(size / 5)}=`, expectedRedact: `${"token".repeat(size / 5)}=` },
+      { name: "repeated PEM BEGIN without END", input: "-----BEGIN PRIVATE KEY-----".repeat(Math.floor(size / 27)), expectedRedact: "-----BEGIN PRIVATE KEY-----".repeat(Math.floor(size / 27)) },
+      { name: "token= + repeated dots + x", input: `token=${".".repeat(size)}x`, expectedRedact: "token=[redacted]" },
+    ];
+
+    for (const c of cases) {
+      let t0 = performance.now();
+      const redacted = redact(c.input);
+      let dt = performance.now() - t0;
+      assert.equal(redacted, c.expectedRedact, `${size} ${c.name}: redact output`);
+      assert.ok(dt < budgetMs, `${size} ${c.name}: redact took ${dt.toFixed(1)} ms (budget ${budgetMs} ms)`);
+
+      t0 = performance.now();
+      const secrets = findSecrets(c.input);
+      dt = performance.now() - t0;
+      assert.deepEqual(secrets, [], `${size} ${c.name}: findSecrets output`);
+      assert.ok(dt < budgetMs, `${size} ${c.name}: findSecrets took ${dt.toFixed(1)} ms (budget ${budgetMs} ms)`);
+
+      t0 = performance.now();
+      const masked = maskSecrets(c.input);
+      dt = performance.now() - t0;
+      assert.deepEqual(masked, { text: c.input, masked: 0 }, `${size} ${c.name}: maskSecrets output`);
+      assert.ok(dt < budgetMs, `${size} ${c.name}: maskSecrets took ${dt.toFixed(1)} ms (budget ${budgetMs} ms)`);
+    }
+
+    const dotsX = `${".".repeat(size)}x`;
+    let t0 = performance.now();
+    assert.equal(looksLikeSecretValue(dotsX), false);
+    let dt = performance.now() - t0;
+    assert.ok(dt < budgetMs, `${size} looksLikeSecretValue(dots+x) took ${dt.toFixed(1)} ms (budget ${budgetMs} ms)`);
+
+    t0 = performance.now();
+    assert.equal(syntheticish(dotsX), true);
+    assert.equal(syntheticish(`${".".repeat(size)}k7Rm2Qx9Lp4Ns8Vt`), false);
+    dt = performance.now() - t0;
+    assert.ok(dt < budgetMs, `${size} syntheticish(dots+tail) took ${dt.toFixed(1)} ms (budget ${budgetMs} ms)`);
+  };
+
+  runSuite(50_000, 250);
+  runSuite(200_000, 500);
 });

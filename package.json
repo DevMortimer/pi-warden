@@ -1,6 +1,6 @@
 {
   "name": "pi-warden",
-  "version": "2.21.4",
+  "version": "2.21.5",
   "description": "Zero-key runtime guardrails for Pi, Claude Code, and Codex — blocks destructive commands and secret exfiltration, enforces project rules, and breaks agent loops.",
   "type": "module",
   "license": "MIT",
@@ -77,7 +77,7 @@
     "preview": "node scripts/render-preview.mjs",
     "hero": "node scripts/render-hero.mjs",
     "demo": "node scripts/record-demo.mjs",
-    "check": "npm run typecheck && npm run build && npm test",
+    "check": "node scripts/check.mjs",
     "prepack": "npm run build",
     "eval:ab": "node scripts/eval-ab.mjs",
     "eval:power": "node eval/power.mjs",
