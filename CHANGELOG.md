@@ -8,6 +8,13 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.3
+
+### Fixed
+
+- Hardened local Warden-S1 MLX queue scheduling and daemon logging: `/v1/systemone` and `/v1/evaluate` now jump ahead of queued `/v1/prewarm` requests, duplicate session prewarms coalesce latest-wins and drop disconnected or superseded jobs before GPU execution, client socket disconnects exit quietly without `BrokenPipeError` tracebacks, and `warden-s1-daemon.log` rotates at `2 MiB` (`<= 4 MiB` total with `.1`) both at startup and live in-process. (#243)
+- Background Warden-S1 session prewarming now activates lazily only after a session invokes local judgments (while inactive sessions still run local block-stepped chunk compaction past `maxPrefixTokens` with zero daemon calls), and standalone `choice` project-rules checks (`rule_*`, `turn_*`, `rules`, `which_edit`) run statelessly (`stateless: true`) on both MLX and ONNX without `<turn>` score dilution or L1 session eviction while preserving the `0.70` `rules.threshold`. (#243)
+
 ## 2.21.2
 
 ### Fixed
