@@ -235,7 +235,7 @@ pi-warden's architecture translates peer-reviewed and preprint agent-safety, con
 
 | Command | What it does |
 | --- | --- |
-| `/warden status` | Guards, mode, thresholds, taint summary, context masking stats, session counts, and running build. |
+| `/warden status [menu\|full]` | Guards, mode, thresholds, taint summary, context masking stats, session counts, and running build (`menu` and `full` open an interactive browser). |
 | `/warden enable`, `/warden disable` | Consent for Jev judgments. Offline checks stay on either way. |
 | `/warden model status\|download\|remove` | The local Warden-S1 model: runtime, cache folder, download state, and its daemon; download and verify the weights; stop the daemon and delete them. |
 | `/warden mode steer\|confirm\|advise` | What a hold does. |

@@ -116,3 +116,32 @@ test("config panel: unchanged setViewport preserves mouse-wheel scroll past curs
   const resized = panel.render(80).join("\n");
   assert.doesNotMatch(resized, /above/);
 });
+
+test("config panel: aligns values, highlights selected key, shows unsaved badge, and renders safely below width 30", () => {
+  const taggedTheme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>`, bold: (text: string) => text };
+  const panel = new ConfigPanel(defaultConfig(), taggedTheme, { close() {}, unfocus() {} }, () => {}, undefined, {});
+  panel.setViewport(12);
+
+  for (const width of [10, 15, 20, 29]) {
+    const rendered = panel.render(width);
+    assert.equal(rendered.length, 12, `width ${width} renders exact viewport rows`);
+  }
+
+  const plainPanel = new ConfigPanel(defaultConfig(), theme, { close() {}, unfocus() {} }, () => {}, undefined, {});
+  plainPanel.setViewport(12);
+  const wide = plainPanel.render(80);
+  assert.match(wide[0]!, /pi-warden config · browsing/);
+  const enabledLine = wide.find(row => row.includes("> enabled"))!;
+  const autoDownloadLine = wide.find(row => row.includes("autoDownload"))!;
+  assert.equal(enabledLine.indexOf("●"), autoDownloadLine.indexOf("○"), "top-level and nested values align to the same column");
+
+  const tagged = panel.render(80);
+  assert.match(tagged[0]!, /<muted> · browsing<\/muted>/);
+  assert.ok(tagged.some(row => row.includes("> <accent>enabled")), "selected key uses accent highlight");
+  assert.ok(tagged.some(row => row.includes("  <muted>typesafe")), "unselected key uses muted style");
+
+  assert.ok(panel.handleInput);
+  panel.handleInput("\r");
+  const staged = panel.render(80);
+  assert.ok(staged[0]!.includes("<warning> · 1 unsaved</warning>"), "staged edit shows warning badge in title");
+});
