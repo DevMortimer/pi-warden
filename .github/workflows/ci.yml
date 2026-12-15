@@ -61,6 +61,12 @@ jobs:
           node-version: "24"
           cache: npm
       - run: mkdir -p "$RUNNER_TEMP/package"
+      - name: Validate PR release bump
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/check-pr-release.mjs --base "$BASE_SHA" --head "$HEAD_SHA"
       - name: Validate release tag and extract release notes
         if: startsWith(github.ref, 'refs/tags/')
         env:
