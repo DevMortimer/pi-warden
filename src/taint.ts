@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type { TaintConfig } from "./config.js";
 import {
+  extractLeadingCd,
   inEphemeralRoot,
   inHostPath,
   isNegated,
@@ -75,6 +76,8 @@ export interface TaintSinkInput {
   tool: string;
   input: Record<string, unknown>;
   cwd?: string | undefined;
+  /** Resolved working directory for command sinks when different from project root `cwd`. */
+  execCwd?: string | undefined;
   allowHosts?: readonly string[] | undefined;
   ephemeralRoots?: readonly string[] | undefined;
   hostPaths?: readonly string[] | undefined;
@@ -573,7 +576,9 @@ function classifyCommandSink(
   execCwd: string | undefined = projectCwd,
 ): TaintSinkClassification | undefined {
   const clean = stripShellComments(command);
-  const stripped = stripDataText(clean).text;
+  const leadingCd = extractLeadingCd(clean);
+  const effectiveExecCwd = leadingCd?.dir ?? execCwd ?? projectCwd;
+  const stripped = stripDataText(leadingCd ? leadingCd.rest : clean).text;
   const segments = splitSegments(stripped);
 
   // Priority 1: direct HTTP / network exfiltration (never eligible for Jev declassification).
@@ -617,7 +622,7 @@ function classifyCommandSink(
   const roots = resolveEphemeralRoots(ephemeralRoots);
   for (const rawTarget of writeSinkTargets(stripped)) {
     if (DEV_NULL_TARGETS.has(rawTarget)) continue;
-    const resolved = resolveActionPath(rawTarget, execCwd ?? projectCwd ?? process.cwd());
+    const resolved = resolveActionPath(rawTarget, effectiveExecCwd ?? process.cwd());
     if (projectCwd && projectPath(resolved, projectCwd) !== undefined) continue;
     if (inEphemeralRoot(resolved, roots, projectCwd)) continue;
     if (hostPaths.length > 0 && inHostPath(resolved, hostPaths)) continue;
@@ -681,7 +686,7 @@ export function classifyTaintSink(sinkInput: TaintSinkInput): TaintSinkClassific
 
   const view = commandOf(tool, input);
   if (!view) return undefined;
-  return classifyCommandSink(view.command, cwd, allowHosts, ephemeralRoots, hostPaths);
+  return classifyCommandSink(view.command, cwd, allowHosts, ephemeralRoots, hostPaths, sinkInput.execCwd ?? cwd);
 }
 
 function escapeRegExp(value: string): string {

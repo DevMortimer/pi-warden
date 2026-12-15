@@ -29,7 +29,12 @@ export interface GuardedSubcall {
   /** Canonical tool name ("bash" | "write" | "edit" | "read" | original tool) for ActionGuard/RulesGuard/Arming parity. */
   tool: string;
   input: Record<string, unknown>;
+  /** Session project root (`ctx.cwd`), never overridden by a step's working directory. */
   cwd: string;
+  /** Resolved execution directory when a `work` `run` step sets `step.cwd` outside/different from `resolve(cwd)`. */
+  execCwd?: string;
+  /** Original unprefixed step command when `input.command` carries a synthesized `cd -- <execCwd> &&` prefix. */
+  rawCommand?: string;
   stepIndex?: number;
 }
 
@@ -42,6 +47,17 @@ function resolveStepCwd(target: string, cwd: string): string {
   if (trimmed === "~") return homedir();
   if (trimmed.startsWith("~/")) return resolve(homedir(), trimmed.slice(2));
   return resolve(cwd, trimmed);
+}
+
+/** Quote a path for a shell `cd -- <dir>` prefix while keeping plain POSIX paths readable. */
+export function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** Prefix a shell command with `cd -- <dir> &&` so guards and judges see the step working directory without spoofing project root. */
+export function prefixStepCwd(stepCwd: string, command: string): string {
+  return `cd -- ${shellQuote(stepCwd)} && ${command}`;
 }
 
 /** First non-empty file path field used across Pi (`path`), Claude/ACP (`file_path`, `Path`), and `work` steps. */
@@ -206,11 +222,15 @@ export function guardedSubcallsOf(
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i]!;
         if (step.op === "run") {
+          const projectRoot = resolve(cwd);
+          const stepCwd = step.cwd ? resolveStepCwd(step.cwd, cwd) : projectRoot;
+          const customCwd = stepCwd !== projectRoot;
           out.push({
             id: `${toolCallId}#step${i}`,
             tool: "bash",
-            input: { command: step.command },
-            cwd: step.cwd ? resolveStepCwd(step.cwd, cwd) : cwd,
+            input: { command: customCwd ? prefixStepCwd(stepCwd, step.command) : step.command },
+            cwd,
+            ...(customCwd ? { execCwd: stepCwd, rawCommand: step.command } : {}),
             stepIndex: i,
           });
         } else if (step.op === "write") {

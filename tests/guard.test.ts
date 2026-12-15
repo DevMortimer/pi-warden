@@ -10,7 +10,8 @@ import { after, before, test } from "node:test";
 import { TypeSafeIntegrationError } from "pi-typesafe";
 import { defaultConfig, PACKAGE_NAME } from "../src/config.js";
 import { defaultHostDirs } from "../src/host-dirs.js";
-import { BUILT_IN_IDS, CONFIG_HOLD_ID, EXEMPTABLE_IDS, configWriteTargets, bornAfter, buildRequest, commandFamily, createdScratch, mktempOnly, movedInTargets, realTarget, scratchCandidates, scratchPaths, describeAction, evaluateAction, formatVerdict, hostPaths, inertPathRules, intentSteer, isReadOnlyCommand, largeOutputNotice, matchPatterns, offTaskSteer, pruneScratch, scratchIdentity, steerFingerprint, SteerRepeatWindow, steerReason, stripDataText, textApproves, unknownExemptIds, isVisibleCommand, volatileTempRoots, wardenHostPaths } from "../src/guard.js";
+import { BUILT_IN_IDS, CONFIG_HOLD_ID, EXEMPTABLE_IDS, configWriteTargets, bornAfter, buildRequest, commandFamily, createdScratch, extractLeadingCd, mktempOnly, movedInTargets, realTarget, scratchCandidates, scratchPaths, describeAction, evaluateAction, formatVerdict, hostPaths, inertPathRules, intentSteer, isReadOnlyCommand, largeOutputNotice, matchPatterns, offTaskSteer, pruneScratch, scratchIdentity, steerFingerprint, SteerRepeatWindow, steerReason, stripDataText, textApproves, unknownExemptIds, isVisibleCommand, volatileTempRoots, wardenHostPaths } from "../src/guard.js";
+import { prefixStepCwd } from "../src/tools.js";
 import type { Judge } from "../src/guard.js";
 import { actionDetails } from "../src/trace.js";
 import { actionTokens } from "../src/widget.js";
@@ -2232,4 +2233,55 @@ test("a scratch project's file is free at any depth under temp, and the session'
   assert.equal(configWriteTargets("write", { path: join(deep, ".pi", "PI-WARDEN.JSON"), content: "{}" }, deep, defaultHostDirs()).length, 1);
   assert.equal(configWriteTargets("bash", { command: "echo {} > .PI/PI-WARDEN.JSON" }, deep, defaultHostDirs()).length, 1);
   await rm(root, { recursive: true, force: true });
+});
+
+test("leading cd -- <dir> && and quoted cd paths preserve project-root containment on relative rm targets", () => {
+  const project = "/var/tmp/example-project";
+  const idsFor = (command: string, projectRoot = project) =>
+    matchPatterns("bash", { command }, projectRoot).filter(hit => hit.id.startsWith("rm-")).map(hit => hit.id);
+
+  assert.deepEqual(extractLeadingCd("cd -- /var/tmp/outside && rm -rf sub"), { dir: "/var/tmp/outside", rest: "rm -rf sub" });
+  assert.deepEqual(
+    extractLeadingCd(prefixStepCwd("/var/tmp/my outside;cd /var/tmp/example-project", "rm -rf sub")),
+    { dir: "/var/tmp/my outside;cd /var/tmp/example-project", rest: "rm -rf sub" },
+  );
+  assert.deepEqual(
+    extractLeadingCd(prefixStepCwd("/var/tmp/it's outside", "rm -rf sub")),
+    { dir: "/var/tmp/it's outside", rest: "rm -rf sub" },
+  );
+
+  for (const dir of [
+    "/var/tmp/outside",
+    "/var/tmp/my outside dir",
+    "/var/tmp/it's outside",
+    "/var/tmp/a;cd /var/tmp/example-project",
+    "/var/tmp/dir$HOME",
+    homedir(),
+  ]) {
+    assert.deepEqual(
+      idsFor(prefixStepCwd(dir, "rm -rf sub")),
+      ["rm-recursive-dangerous-target"],
+      `outside-project cwd ${dir} must hold relative rm`,
+    );
+    assert.deepEqual(
+      idsFor(prefixStepCwd(dir, "sudo rm -rf sub")),
+      ["rm-recursive-dangerous-target"],
+      `sudo in outside-project cwd ${dir} must keep dangerous-target hold`,
+    );
+  }
+  assert.deepEqual(
+    idsFor("echo ok && cd -- '/var/tmp/my outside dir' && rm -rf sub"),
+    ["rm-recursive-dangerous-target"],
+    "mid-command quoted cd with spaces resolves as one operand",
+  );
+  assert.deepEqual(
+    idsFor(prefixStepCwd("/var/tmp", "rm -rf example-project")),
+    ["rm-recursive-dangerous-target"],
+    "deleting project root from parent directory must hold",
+  );
+  assert.deepEqual(
+    idsFor(prefixStepCwd("/var/tmp/example-project/sub", "rm -rf dist")),
+    ["rm-rf"],
+    "subdirectory inside the project stays a relative project rm warning",
+  );
 });

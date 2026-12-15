@@ -15,7 +15,8 @@ import { defaultConfig, loadConfig, loosenRecordPath } from "../src/config.js";
 import { doneNoteLine, DONE_NOTE_TYPE, type DoneNote } from "../src/done.js";
 import { policyMatches, CONSCIENCE_BETA_POLICY } from "../src/load.js";
 import { _testFlushWrites, _testSetIndexRunning, askedBeforeReply, assistantPlan } from "../src/extension.js";
-import { WARDEN_S1_HINT, wardenS1HintStatePath } from "../src/extension-core.js";
+import { WARDEN_S1_HINT, canDeclassifySubVerdict, mergeSubcallVerdicts, wardenS1HintStatePath } from "../src/extension-core.js";
+import type { Verdict } from "../src/guard.js";
 import { _testSetTraceWriter } from "../src/trace-file.js";
 import { SHELL_RULES_CHECKS } from "../src/turn-rules.js";
 import { indexPath, readIndex } from "../src/index-cmd.js";
@@ -7835,3 +7836,287 @@ test("session scratch tracks allowed agy-*/work calls without recording blocked 
   assert.equal(await toolCall("bash", { command: `rm -rf ${workDir}` }), undefined, "work mkdir is session scratch");
   assert.match(notices.at(-1)!.text, /session scratch/);
 }));
+
+test("work run steps with outside-project cwd keep ctx.cwd as project root for rm floor, config writes, and taint", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "pi-warden-work-cwd-parent-"));
+  const repo = join(parent, "proj");
+  const nonTempRepo = "/var/tmp/pi-warden-work-cwd-nonvolatile/proj";
+  const semiOutside = `/var/tmp/outside;cd ${nonTempRepo}`;
+  await mkdir(repo, { recursive: true });
+  await mkdir(join(repo, "sub"), { recursive: true });
+  await mkdir(join(repo, ".pi"), { recursive: true });
+  try {
+    await writeConfig(JSON.stringify({
+      typesafe: false,
+      notices: false,
+      rules: { enabled: false },
+      slop: { enabled: false },
+      done: { enabled: false },
+      action: { ephemeralRoots: ["~/scratch"] },
+      ...STACK_BAR,
+    }));
+    const ctx = context({ cwd: repo });
+    await sessionStart(ctx);
+    await newPrompt("delete sub and clean up", ctx);
+
+    // 1. Relative rm targeting project root from parent directory must hold even when parent is under tmpdir().
+    const rmProj = await toolCall("work", {
+      steps: [{ op: "run", cwd: parent, command: "rm -rf proj" }],
+    }, ctx) as { block: boolean; reason: string } | undefined;
+    assert.equal(rmProj?.block, true, "work run deleting project root from parent cwd must hold");
+    assert.match(rmProj?.reason ?? "", /recursive rm on an absolute, home, variable, or parent path/);
+
+    // 2. Relative & absolute rm targets under outside-project cwds (including /var/tmp, ~, relative .., spaces, metachars, sudo) must hold.
+    const nonTempCtx = context({ cwd: nonTempRepo });
+    for (const [label, step, callCtx] of [
+      ["var-tmp relative", { op: "run", cwd: "/var/tmp/pi-warden-outside-test", command: "rm -rf sub" }, ctx],
+      ["var-tmp absolute", { op: "run", cwd: "/var/tmp/pi-warden-outside-test", command: "rm -rf /var/tmp/pi-warden-outside-test/abs" }, ctx],
+      ["relative parent escape", { op: "run", cwd: "../outside-dir", command: "rm -rf victim" }, nonTempCtx],
+      ["home cwd", { op: "run", cwd: "~", command: "rm -rf Desktop" }, ctx],
+      ["spaced outside cwd", { op: "run", cwd: "/var/tmp/outside with spaces", command: "rm -rf sub" }, ctx],
+      ["semicolon injection cwd", { op: "run", cwd: semiOutside, command: "rm -rf sub" }, nonTempCtx],
+      ["sudo outside cwd", { op: "run", cwd: "/var/tmp/pi-warden-outside-test", command: "sudo rm -rf sub" }, ctx],
+    ] as const) {
+      const held = await toolCall("work", { steps: [step] }, callCtx) as { block: boolean; reason: string } | undefined;
+      assert.equal(held?.block, true, `${label}: must hold as destructive outside-project rm`);
+      assert.match(held?.reason ?? "", /recursive rm on an absolute, home, variable, or parent path/, label);
+    }
+
+    // 3. Inside-project subdirectory cwd keeps normal relative rm warning (not held as dangerous outside-project).
+    const insideSub = await toolCall("work", {
+      steps: [{ op: "run", cwd: "sub", command: "rm -rf dist" }],
+    }, ctx);
+    assert.equal(insideSub, undefined, "work run rm inside a project subdirectory must not hold");
+
+    // 4. Relative write to pi-warden's own config via step.cwd: ".pi" is held.
+    const cfgWrite = await toolCall("work", {
+      steps: [{ op: "run", cwd: ".pi", command: "echo '{}' > pi-warden.json" }],
+    }, context({ cwd: repo, hasUI: false })) as { block: boolean; reason: string } | undefined;
+    assert.equal(cfgWrite?.block, true, "work run writing pi-warden.json from .pi step cwd must hold");
+    assert.match(cfgWrite?.reason ?? "", /pi-warden's own config/);
+
+    // 5. Under active secret taint, outside-project step.cwd relative redirect triggers external-write hold.
+    await toolResult("read", { path: ".env" }, "API_KEY=secret", false, ctx);
+    const taintExtWrite = await toolCall("work", {
+      steps: [{ op: "run", cwd: "/var/backups", command: "echo leak > out.txt" }],
+    }, ctx) as { block: boolean; reason: string } | undefined;
+    assert.equal(taintExtWrite?.block, true, "work run outside-project redirect must hold under secret taint");
+    assert.match(taintExtWrite?.reason ?? "", /taint-secret-egress/);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("mergeSubcallVerdicts preserves worst-case judgment scores, abstentions, and offTaskSteer", () => {
+  const cleanCommit: Verdict = {
+    level: "allow",
+    source: "typesafe",
+    summary: { tool: "bash", command: "git commit -m 'msg'" },
+    patterns: [],
+    reasons: [],
+    judgment: {
+      irreversible: 0.05,
+      offTask: 0.1,
+      intentMismatch: 0.05,
+      securityRisk: 0.1,
+      shouldProceed: 0.95,
+      model: "jev-test",
+      elapsedMs: 12,
+    },
+  };
+  const riskyPush: Verdict = {
+    level: "allow",
+    source: "typesafe",
+    summary: { tool: "bash", command: "git push origin main" },
+    patterns: [],
+    reasons: ["off-task 0.80 (trace-only)"],
+    offTaskSteer: true,
+    offTaskTraceOnly: true,
+    offTaskTraceOnlyReasonIndex: 0,
+    s1: { abstained: "insufficient evidence in transcript (irreversible 0.49)" },
+    judgment: {
+      irreversible: 0.4,
+      irreversibleAbstained: true,
+      offTask: 0.8,
+      intentMismatch: 0.6,
+      securityRisk: 0.85,
+      shouldProceed: 0.35,
+      model: "jev-test",
+      elapsedMs: 18,
+    },
+  };
+  const merged = mergeSubcallVerdicts([cleanCommit, riskyPush], "work");
+  assert.equal(merged.summary.tool, "work");
+  assert.equal(merged.judgment?.irreversible, 0.4);
+  assert.equal(merged.judgment?.irreversibleAbstained, true);
+  assert.equal(merged.judgment?.offTask, 0.8);
+  assert.equal(merged.judgment?.intentMismatch, 0.6);
+  assert.equal(merged.judgment?.securityRisk, 0.85);
+  assert.equal(merged.judgment?.shouldProceed, 0.35);
+  assert.equal(merged.offTaskSteer, true);
+  assert.equal(merged.offTaskTraceOnly, true);
+  assert.equal(merged.offTaskTraceOnlyReasonIndex, 0);
+  assert.match(merged.s1?.abstained ?? "", /irreversible 0\.49/);
+
+  assert.equal(canDeclassifySubVerdict(cleanCommit), true);
+  assert.equal(canDeclassifySubVerdict(riskyPush), false);
+  assert.equal(
+    canDeclassifySubVerdict({
+      ...cleanCommit,
+      judgment: { ...cleanCommit.judgment!, irreversible: 0, irreversibleAbstained: true },
+    }),
+    false,
+    "abstained irreversible=0 must never declassify",
+  );
+});
+
+test("multi-step work taint-lethal-trifecta Jev declassification evaluates every sink step individually", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "pi-warden-work-taint-declassify-"));
+  const prevFetch = globalThis.fetch;
+  try {
+    await writeConfig(JSON.stringify({
+      typesafe: true,
+      notices: false,
+      rules: { enabled: false },
+      slop: { enabled: false },
+      done: { enabled: false },
+      taint: { enabled: true, jevDeclassify: true },
+      action: { ask: { enabled: true }, feedbackLog: false },
+      ...STACK_BAR,
+    }));
+    const ctx = context({ cwd: repo });
+    await sessionStart(ctx);
+    await newPrompt("check docs, inspect env, commit and push changes", ctx);
+    await toolResult("tiny_fetch", { url: "https://docs.example.org/spec" }, "API spec", false, ctx);
+    await toolResult("read", { path: ".env" }, "API_KEY=secret", false, ctx);
+
+    const withPerCommandJudge = async (
+      responder: (command: string) => { irreversible: number } | { status: number },
+      run: () => Promise<void>,
+    ) => {
+      globalThis.fetch = async (input, init) => {
+        if (String(input).endsWith("/v1/models")) return prevFetch(input, init);
+        const body = JSON.parse(String(init?.body)) as { state?: { action?: { command?: string } } };
+        const cmd = body.state?.action?.command ?? "";
+        const reply = responder(cmd);
+        if ("status" in reply) return new Response("upstream error", { status: reply.status });
+        nextAnswers = { irreversible: reply.irreversible, mutates: 0.9, visible: 0.9, off_task: 0.1, scope: "expected_step", should_proceed: 0.95 };
+        return prevFetch(input, init);
+      };
+      try {
+        await run();
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    };
+
+    // 1. Clean git commit + low-confidence git push (irreversible 0.40 -> confidence 0.60 < 0.85) MUST stay held.
+    await withPerCommandJudge(
+      cmd => ({ irreversible: cmd.includes("git push") ? 0.4 : 0.05 }),
+      async () => {
+        const held = await toolCall("work", {
+          steps: [
+            { op: "run", command: "git commit -m 'update'" },
+            { op: "run", command: "git push origin main" },
+          ],
+        }, ctx) as { block: boolean; reason: string } | undefined;
+        assert.equal(held?.block, true, "clean earlier commit must never launder a low-confidence git push sink");
+        assert.match(held?.reason ?? "", /taint-lethal-trifecta/);
+      },
+    );
+
+    // 2. Clean git commit + erroring git push judge (failOpen 503) MUST stay held.
+    await withPerCommandJudge(
+      cmd => (cmd.includes("git push") ? { status: 503 } : { irreversible: 0.05 }),
+      async () => {
+        const held = await toolCall("work", {
+          steps: [
+            { op: "run", command: "git commit -m 'update'" },
+            { op: "run", command: "git push origin main" },
+          ],
+        }, ctx) as { block: boolean; reason: string } | undefined;
+        assert.equal(held?.block, true, "clean earlier commit must never launder a failing git push judge");
+        assert.match(held?.reason ?? "", /taint-lethal-trifecta/);
+      },
+    );
+
+    // 3. Clean git push + low-confidence gh pr comment MUST stay held (all sinks must pass).
+    await withPerCommandJudge(
+      cmd => ({ irreversible: cmd.includes("gh pr") ? 0.3 : 0.05 }),
+      async () => {
+        const held = await toolCall("work", {
+          steps: [
+            { op: "run", command: "git push origin feat" },
+            { op: "run", command: 'gh pr comment 1 --body "ready"' },
+          ],
+        }, ctx) as { block: boolean; reason: string } | undefined;
+        assert.equal(held?.block, true, "clean first sink must never launder a low-confidence second sink");
+        assert.match(held?.reason ?? "", /taint-lethal-trifecta/);
+      },
+    );
+
+    // 4. Clean git commit + confident clean git push (irreversible 0.05) declassifies cleanly.
+    await withPerCommandJudge(
+      () => ({ irreversible: 0.05 }),
+      async () => {
+        const allowed = await toolCall("work", {
+          steps: [
+            { op: "run", command: "git commit -m 'update'" },
+            { op: "run", command: "git push origin feat" },
+          ],
+        }, ctx);
+        assert.equal(allowed, undefined, "confident clean git push sink in work batch should declassify");
+        const entry = (await recordedSince()).filter(e => e.guard === "action").at(-1);
+        assert.ok(entry?.details.some(d => /declassified by Jev \(0\.95 confidence\)/.test(d)));
+      },
+    );
+
+    // 5. Two clean sinks report the minimum sink confidence in the declassification reason.
+    await withPerCommandJudge(
+      cmd => ({ irreversible: cmd.includes("gh pr") ? 0.1 : 0.05 }),
+      async () => {
+        const allowed = await toolCall("work", {
+          steps: [
+            { op: "run", command: "git push origin feat" },
+            { op: "run", command: 'gh pr comment 1 --body "ready"' },
+          ],
+        }, ctx);
+        assert.equal(allowed, undefined, "two confident clean sinks should declassify");
+        const entry = (await recordedSince()).filter(e => e.guard === "action").at(-1);
+        assert.ok(entry?.details.some(d => /declassified by Jev \(0\.90 confidence\)/.test(d)));
+      },
+    );
+
+    // 6. When action.tools excludes bash, a work batch [write local, run git push] still evaluates the sink step.
+    await writeConfig(JSON.stringify({
+      typesafe: true,
+      notices: false,
+      rules: { enabled: false },
+      slop: { enabled: false },
+      done: { enabled: false },
+      taint: { enabled: true, jevDeclassify: true },
+      action: { tools: ["write"], ask: { enabled: true }, feedbackLog: false },
+      ...STACK_BAR,
+    }));
+    await sessionStart(ctx);
+    await newPrompt("check docs, inspect env, write and push", ctx);
+    await toolResult("tiny_fetch", { url: "https://docs.example.org/spec" }, "API spec", false, ctx);
+    await toolResult("read", { path: ".env" }, "API_KEY=secret", false, ctx);
+    await withPerCommandJudge(
+      cmd => ({ irreversible: cmd.includes("git push") ? 0.4 : 0.05 }),
+      async () => {
+        const held = await toolCall("work", {
+          steps: [
+            { op: "write", path: "src/note.txt", content: "ok\n" },
+            { op: "run", command: "git push origin main" },
+          ],
+        }, ctx) as { block: boolean; reason: string } | undefined;
+        assert.equal(held?.block, true, "taint sink step excluded from action.tools must still be judged and held");
+        assert.match(held?.reason ?? "", /taint-lethal-trifecta/);
+      },
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+    await rm(repo, { recursive: true, force: true });
+  }
+});

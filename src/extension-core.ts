@@ -34,7 +34,7 @@ import type { DoneNote, RunEvidence } from "./done.js";
 import { causeNudge, causePreFilter, emptyCauseActivity, evaluateCause, formatCause, recordCauseActivity } from "./cause.js";
 import type { CauseActivity, CauseStore } from "./cause.js";
 import { CONFIG_HOLD_ID, configWriteTargets, createdScratch, describeAsked, evaluateAction, formatVerdictTokens, higher, inertPathRules, intentSteer, isReadOnlyCommand, largeOutputNotice, movedInTargets, offTaskSteer, pruneScratch, scratchCandidates, SCRATCH_PATHS_ENV, scratchPaths, scoreFreeReason, shouldProceedMessage, SLOP_LABELS, SteerRepeatWindow, steerReason, stripDataText, unknownExemptIds, wardenHostPaths, writeSinkTargets, isVisibleCommand } from "./guard.js";
-import type { Level, PatternHit, PreviousAction, ScratchIdentity, SlopSymptom, TaskMessage, Verdict } from "./guard.js";
+import type { Judgment, Level, PatternHit, PreviousAction, ScratchIdentity, SlopSymptom, TaskMessage, Verdict } from "./guard.js";
 import { commandOf, guardedSubcallsOf, inputPathOf, isFileReadTool, isFileWriteTool, isToolGuarded } from "./tools.js";
 import type { GuardedSubcall } from "./tools.js";
 import { mergeWrites, shellWrites } from "./shell-writes.js";
@@ -108,7 +108,7 @@ import type { PanelController, PanelUi } from "./panel-core.js";
 import { Trace, actionDetails, causeDetails, doneDetails, proseDetails, rulesDetails, runawayDetails, stuckDetails } from "./trace.js";
 import type { GuardName, TraceEntry } from "./trace.js";
 import { TraceFile, judgmentsState, traceDir, traceFilePath } from "./trace-file.js";
-import { classifyTaintSink, formatTaintStatus, TaintMonitor } from "./taint.js";
+import { classifyTaintSink, formatTaintStatus, isJevDeclassifiableSink, TaintMonitor } from "./taint.js";
 import { actionTokens, DEFAULT_TEMPLATES, LEVEL_COLOR, pickSentenceTemplate, proseTokens, renderTemplate, rulesTokens, SENTENCE_TEMPLATES, TOKEN_NAMES } from "./widget.js";
 import type { statusWidget } from "./widget-render.js";
 import { createSupervisionHandler } from "./supervision-handler.js";
@@ -544,7 +544,7 @@ function adaptActionConfig(
 }
 
 /** Combine per-step verdicts of a projected tool call (`agy-*` or batch `work`) into one verdict labeled with the original tool. */
-function mergeSubcallVerdicts(verdicts: readonly Verdict[], originalTool: string): Verdict {
+export function mergeSubcallVerdicts(verdicts: readonly Verdict[], originalTool: string): Verdict {
   const first = verdicts[0]!;
   if (verdicts.length === 1) {
     return first.summary.tool === originalTool ? first : { ...first, summary: { ...first.summary, tool: originalTool } };
@@ -561,15 +561,28 @@ function mergeSubcallVerdicts(verdicts: readonly Verdict[], originalTool: string
   const reasons = [...primary.reasons];
   const slopSymptoms: SlopSymptom[] = [];
   const slopReasons: string[] = [];
-  let maxSecurityRisk = primary.judgment?.securityRisk;
-  let judgment = primary.judgment;
-  let approvedByUser = primary.approvedByUser;
+  let baseJudgment = primary.judgment;
+  let maxIrreversible = baseJudgment?.irreversible;
+  let maxOffTask = baseJudgment?.offTask;
+  let maxIntentMismatch = baseJudgment?.intentMismatch;
+  let maxSecurityRisk = baseJudgment?.securityRisk;
+  let minShouldProceed = baseJudgment?.shouldProceed;
+  let maxMutates = baseJudgment?.mutates;
+  let maxVisible = baseJudgment?.visible;
+  let maxLargeOutput = baseJudgment?.largeOutput;
+  let irreversibleAbstained = baseJudgment?.irreversibleAbstained === true;
+  let approvedByUser = primary.approvedByUser === true;
   let approvalError = primary.approvalError;
-  let intentMismatch = primary.intentMismatch;
-  let shouldProceedSteer = primary.shouldProceedSteer;
+  let intentMismatch = primary.intentMismatch === true;
+  let offTaskSteer = primary.offTaskSteer === true;
+  let hasDeliveredOffTaskSteer = primary.offTaskSteer === true && !primary.offTaskTraceOnly;
+  let hasTraceOnlyOffTask = primary.offTaskTraceOnly === true;
+  let offTaskTraceOnlyReasonIndex = primary.offTaskTraceOnlyReasonIndex;
+  let shouldProceedSteer = primary.shouldProceedSteer === true;
   let largeOutputFamily = primary.largeOutputFamily;
   let error = primary.error;
   let errorCode = primary.errorCode;
+  let s1 = primary.s1;
 
   for (const v of verdicts) {
     patterns.push(...v.patterns);
@@ -589,21 +602,80 @@ function mergeSubcallVerdicts(verdicts: readonly Verdict[], originalTool: string
       }
     }
     if (v.judgment) {
-      judgment ??= v.judgment;
+      baseJudgment ??= v.judgment;
+      if (maxIrreversible === undefined || v.judgment.irreversible > maxIrreversible) {
+        maxIrreversible = v.judgment.irreversible;
+      }
+      if (v.judgment.offTask !== undefined && (maxOffTask === undefined || v.judgment.offTask > maxOffTask)) {
+        maxOffTask = v.judgment.offTask;
+      }
+      if (v.judgment.intentMismatch !== undefined && (maxIntentMismatch === undefined || v.judgment.intentMismatch > maxIntentMismatch)) {
+        maxIntentMismatch = v.judgment.intentMismatch;
+      }
       if (v.judgment.securityRisk !== undefined && (maxSecurityRisk === undefined || v.judgment.securityRisk > maxSecurityRisk)) {
         maxSecurityRisk = v.judgment.securityRisk;
       }
+      if (v.judgment.shouldProceed !== undefined && (minShouldProceed === undefined || v.judgment.shouldProceed < minShouldProceed)) {
+        minShouldProceed = v.judgment.shouldProceed;
+      }
+      if (v.judgment.mutates !== undefined && (maxMutates === undefined || v.judgment.mutates > maxMutates)) {
+        maxMutates = v.judgment.mutates;
+      }
+      if (v.judgment.visible !== undefined && (maxVisible === undefined || v.judgment.visible > maxVisible)) {
+        maxVisible = v.judgment.visible;
+      }
+      if (v.judgment.largeOutput !== undefined && (maxLargeOutput === undefined || v.judgment.largeOutput > maxLargeOutput)) {
+        maxLargeOutput = v.judgment.largeOutput;
+      }
+      if (v.judgment.irreversibleAbstained) irreversibleAbstained = true;
     }
     if (v.approvedByUser) approvedByUser = true;
     if (!approvalError && v.approvalError) approvalError = v.approvalError;
     if (v.intentMismatch) intentMismatch = true;
+    if (v.offTaskSteer) {
+      offTaskSteer = true;
+      if (!v.offTaskTraceOnly) hasDeliveredOffTaskSteer = true;
+    }
+    if (v.offTaskTraceOnly) {
+      hasTraceOnlyOffTask = true;
+      if (offTaskTraceOnlyReasonIndex === undefined && v.offTaskTraceOnlyReasonIndex !== undefined) {
+        const traceReason = v.reasons[v.offTaskTraceOnlyReasonIndex];
+        if (traceReason !== undefined) {
+          const idx = reasons.indexOf(traceReason);
+          if (idx >= 0) offTaskTraceOnlyReasonIndex = idx;
+        }
+      }
+    }
     if (v.shouldProceedSteer) shouldProceedSteer = true;
     if (!largeOutputFamily && v.largeOutputFamily) largeOutputFamily = v.largeOutputFamily;
     if (!error && v.error) { error = v.error; errorCode = v.errorCode; }
+    if (v.s1) {
+      if (!s1) s1 = v.s1;
+      else if (v !== primary) {
+        const locus = s1.locus ?? v.s1.locus;
+        const abstained = s1.abstained && v.s1.abstained && s1.abstained !== v.s1.abstained
+          ? `${s1.abstained}; ${v.s1.abstained}`
+          : (s1.abstained ?? v.s1.abstained);
+        s1 = { ...(locus ? { locus } : {}), ...(abstained ? { abstained } : {}) };
+      }
+    }
   }
-  const mergedJudgment = judgment && maxSecurityRisk !== undefined && judgment.securityRisk !== maxSecurityRisk
-    ? { ...judgment, securityRisk: maxSecurityRisk }
-    : judgment;
+  const mergedJudgment: Judgment | undefined = baseJudgment
+    ? {
+        ...baseJudgment,
+        irreversible: maxIrreversible ?? baseJudgment.irreversible,
+        ...(maxOffTask !== undefined ? { offTask: maxOffTask } : {}),
+        ...(maxIntentMismatch !== undefined ? { intentMismatch: maxIntentMismatch } : {}),
+        ...(maxSecurityRisk !== undefined ? { securityRisk: maxSecurityRisk } : {}),
+        ...(minShouldProceed !== undefined ? { shouldProceed: minShouldProceed } : {}),
+        ...(maxMutates !== undefined ? { mutates: maxMutates } : {}),
+        ...(maxVisible !== undefined ? { visible: maxVisible } : {}),
+        ...(maxLargeOutput !== undefined ? { largeOutput: maxLargeOutput } : {}),
+        ...(irreversibleAbstained ? { irreversibleAbstained: true } : {}),
+      }
+    : undefined;
+  const offTaskTraceOnly = hasTraceOnlyOffTask && !hasDeliveredOffTaskSteer;
+  const mergedApprovedByUser = approvedByUser && primary.level !== "confirm" && primary.level !== "deny";
   return {
     ...primary,
     summary: { ...primary.summary, tool: originalTool },
@@ -611,13 +683,27 @@ function mergeSubcallVerdicts(verdicts: readonly Verdict[], originalTool: string
     reasons,
     ...(mergedJudgment ? { judgment: mergedJudgment } : {}),
     ...(slopSymptoms.length ? { slopSymptoms, slopReasons } : {}),
-    ...(approvedByUser ? { approvedByUser } : {}),
+    ...(mergedApprovedByUser ? { approvedByUser: true } : {}),
     ...(approvalError ? { approvalError } : {}),
-    ...(intentMismatch ? { intentMismatch } : {}),
-    ...(shouldProceedSteer ? { shouldProceedSteer } : {}),
+    ...(intentMismatch ? { intentMismatch: true } : {}),
+    ...(offTaskSteer ? { offTaskSteer: true } : {}),
+    ...(offTaskTraceOnly ? { offTaskTraceOnly: true } : {}),
+    ...(offTaskTraceOnlyReasonIndex !== undefined ? { offTaskTraceOnlyReasonIndex } : {}),
+    ...(shouldProceedSteer ? { shouldProceedSteer: true } : {}),
     ...(largeOutputFamily ? { largeOutputFamily } : {}),
     ...(error ? { error, ...(errorCode ? { errorCode } : {}) } : {}),
+    ...(s1 ? { s1 } : {}),
   };
+}
+
+/** True only when a sink subcall's own Jev verdict is a confident, non-abstained clean allow. */
+export function canDeclassifySubVerdict(subVerdict: Verdict): boolean {
+  if (subVerdict.source !== "typesafe" || subVerdict.level !== "allow") return false;
+  if (subVerdict.intentMismatch || subVerdict.offTaskSteer) return false;
+  if (subVerdict.patterns.some(hit => hit.severity === "destructive" || hit.severity === "deny")) return false;
+  // An abstained probe was set to 0 so it cannot warn; read as confidence it would declassify on no evidence.
+  if (!subVerdict.judgment || subVerdict.judgment.irreversibleAbstained) return false;
+  return 1 - subVerdict.judgment.irreversible >= 0.85 - 1e-9;
 }
 
 function clip(text: string): string {
@@ -2581,12 +2667,22 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
         })
       : undefined;
     const taintActive = taintCheck !== undefined && (taintCheck.decision === "hold" || taintCheck.decision === "warn");
+    const subSinkOf = (sub: GuardedSubcall) => classifyTaintSink({
+      tool: sub.tool,
+      input: sub.input,
+      cwd: ctx.cwd,
+      ...(sub.execCwd ? { execCwd: sub.execCwd } : {}),
+      allowHosts: config.taint.allowHosts,
+      ephemeralRoots: config.action.ephemeralRoots,
+      hostPaths: sessionHostPaths,
+    });
     const activeSubcalls = config.action.enabled
       ? subcalls.filter(sub => isToolGuarded(event.toolName, sub.tool, config.action.tools))
       : [];
     if (activeSubcalls.length === 0 && !taintActive) return;
+    const activeSet = new Set(activeSubcalls);
     const inspectTargets: GuardedSubcall[] = activeSubcalls.length > 0
-      ? activeSubcalls
+      ? (taintActive ? subcalls.filter(sub => activeSet.has(sub) || subSinkOf(sub) !== undefined) : activeSubcalls)
       : [{ id: event.toolCallId, tool: event.toolName, input: rawInput, cwd: ctx.cwd }];
     stats.inspected++;
     // First-run warning: no project rules file resolved, one time per session.
@@ -2609,12 +2705,12 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     if (config.action.armingRules.length > 0) {
       for (const sub of activeSubcalls) {
         const inputPath = typeof sub.input.path === "string" ? sub.input.path : undefined;
-        const armCmd = commandOf(sub.tool, sub.input)?.command;
+        const armCmd = sub.rawCommand ?? commandOf(sub.tool, sub.input)?.command;
         // Parity with checkArmed: strip data text before extracting write-sink targets so a redirect
         // mentioned inside a data heredoc (no shell sink) does not arm, but a real redirect in an executed
         // heredoc or plain command does.
         const sinks = armCmd ? writeSinkTargets(stripDataText(armCmd).text) : undefined;
-        arming.arm(sub.tool, inputPath, sub.cwd, sinks);
+        arming.arm(sub.tool, inputPath, sub.execCwd ?? ctx.cwd, sinks);
       }
     }
     const task = latestUserPrompt(ctx);
@@ -2641,11 +2737,11 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const rawShellSkips: ShellSkip[] = [];
     for (const sub of inspectTargets) {
       if (sub.tool !== "bash" || typeof sub.input.command !== "string") continue;
-      const scan = shellWrites(sub.input.command, { home: homedir() });
-      shellScans.set(sub.id, scan);
+      const scan = shellWrites(sub.rawCommand ?? sub.input.command, { home: homedir() });
+      if (!sub.execCwd) shellScans.set(sub.id, scan);
       for (const w of scan.writes) {
-        const resolvedPath = sub.cwd !== ctx.cwd && !w.path.startsWith("/") && !w.path.startsWith("~")
-          ? pathResolve(sub.cwd, w.path)
+        const resolvedPath = sub.execCwd && !w.path.startsWith("/") && !w.path.startsWith("~")
+          ? pathResolve(sub.execCwd, w.path)
           : w.path;
         allShellWrites.push(resolvedPath === w.path ? w : { ...w, path: resolvedPath });
       }
@@ -2711,19 +2807,17 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const spine = taskSpine(ctx.sessionManager.getBranch());
     const askedText = askedBeforeReply(ctx);
     const subVerdicts: Verdict[] = [];
+    const sinkSubVerdicts: Verdict[] = [];
+    const subSinks = taintActive ? inspectTargets.map(subSinkOf) : [];
+    const matchedAnySubSink = subSinks.some(sink => sink !== undefined);
+    const expectedSinkCount = taintActive
+      ? (matchedAnySubSink ? subSinks.filter(sink => sink !== undefined).length : (inspectTargets.length === 1 ? 1 : 0))
+      : 0;
     for (let i = 0; i < inspectTargets.length; i++) {
       const sub = inspectTargets[i]!;
-      const disableAsk = taintCanDeclassify && (
-        inspectTargets.length === 1
-        || classifyTaintSink({
-          tool: sub.tool,
-          input: sub.input,
-          cwd: sub.cwd,
-          allowHosts: config.taint.allowHosts,
-          ephemeralRoots: config.action.ephemeralRoots,
-          hostPaths: sessionHostPaths,
-        }) !== undefined
-      );
+      const subSink = subSinks[i];
+      const isSinkTarget = taintActive && (subSink !== undefined || (!matchedAnySubSink && inspectTargets.length === 1));
+      const disableAsk = taintCanDeclassify && isSinkTarget;
       const subConfig = adaptActionConfig(config.action, event.toolName, sub.tool, effectiveTimeoutMs, taintActive, disableAsk);
       const subVerdict = await actionGuard.inspect(
         { id: sub.id, tool: sub.tool, input: sub.input },
@@ -2737,7 +2831,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
         },
         {
           config: subConfig,
-          cwd: sub.cwd,
+          cwd: ctx.cwd,
           judge: actionJudge,
           signal: ctx.signal,
           slop: { ...config.slop, enabled: config.slop.enabled && !quietNow },
@@ -2752,6 +2846,9 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
         },
       );
       subVerdicts.push(subVerdict);
+      if (isSinkTarget && (!subSink || isJevDeclassifiableSink(subSink.kind))) {
+        sinkSubVerdicts.push(subVerdict);
+      }
       if (subVerdict.level === "deny") break;
     }
     const verdict = mergeSubcallVerdicts(subVerdicts, event.toolName);
@@ -2759,16 +2856,17 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     if (taintCheck && taintActive) {
       if (taintCheck.decision === "hold") {
         const hasHardPattern = verdict.patterns.some(hit => hit.severity === "destructive" || hit.severity === "deny");
-        const jevConfidence = verdict.judgment ? 1 - verdict.judgment.irreversible : 0;
         const declassified = taintCanDeclassify
-          && verdict.source === "typesafe"
           && verdict.level === "allow"
           && !verdict.intentMismatch
           && !verdict.offTaskSteer
           && !hasHardPattern
-          // An abstained probe was set to 0 so it cannot warn; read as confidence it would declassify on no evidence.
-          && !verdict.judgment?.irreversibleAbstained
-          && jevConfidence >= 0.85 - 1e-9;
+          && expectedSinkCount > 0
+          && sinkSubVerdicts.length === expectedSinkCount
+          && sinkSubVerdicts.every(canDeclassifySubVerdict);
+        const jevConfidence = declassified
+          ? Math.min(...sinkSubVerdicts.map(subVerdict => 1 - subVerdict.judgment!.irreversible))
+          : 0;
         if (declassified) {
           verdict.patterns.push({
             id: taintCheck.id!,
@@ -2860,9 +2958,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const configTargets = config.action.exemptRules.includes(CONFIG_HOLD_ID)
       ? []
       : [...new Set(inspectTargets.flatMap(sub => (
-          sub.cwd !== ctx.cwd && sub.tool === "bash" && typeof sub.input.command === "string"
-            ? configWriteTargets("bash", { command: `cd ${JSON.stringify(sub.cwd)} && ${sub.input.command}` }, ctx.cwd, dirs)
-            : configWriteTargets(sub.tool, sub.input, ctx.cwd, dirs, shellScans.get(sub.id))
+          configWriteTargets(sub.tool, sub.input, ctx.cwd, dirs, sub.execCwd ? undefined : shellScans.get(sub.id))
         )))];
     // Name it the way the user sees it: inside this project, otherwise its absolute path.
     const configNames = configTargets.map(path => {
@@ -2898,7 +2994,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       steer(ctx, config, "security", "pi-warden: the proposed write may introduce a security weakness. Check for embedded credentials, disabled TLS, unsafe command/SQL interpolation, broad permissions, or bypassed verification; use a safe implementation instead.");
     }
     if (verdict.judgment) stats.judged++;
-    if (verdict.source === "error") noteError(ctx, verdict.error ?? "TypeSafe request failed.", verdict.errorCode);
+    if (verdict.source === "error" || verdict.error) noteError(ctx, verdict.error ?? "TypeSafe request failed.", verdict.errorCode);
     if (verdict.approvalError) noteError(ctx, `The approval request failed (${verdict.approvalError}); your reply was read offline.`, undefined);
     const mode = activeMode(config, liveUi(ctx) !== undefined);
     if (verdict.approvedByUser) {
@@ -3181,9 +3277,10 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       for (const sub of subcalls) {
         if (sub.tool !== "bash" && sub.tool !== "write") continue;
         if (sub.tool === "bash") hasBash = true;
-        for (const path of scratchCandidates(sub.tool, sub.input, sub.cwd)) candidates.add(path);
+        const rawSubInput = sub.rawCommand ? { command: sub.rawCommand } : sub.input;
+        for (const path of scratchCandidates(sub.tool, rawSubInput, sub.execCwd ?? ctx.cwd)) candidates.add(path);
         if (sub.tool === "bash") {
-          for (const path of movedInTargets(sub.tool, sub.input, sub.cwd, sessionScratchPaths)) moved.add(path);
+          for (const path of movedInTargets(sub.tool, rawSubInput, sub.execCwd ?? ctx.cwd, sessionScratchPaths)) moved.add(path);
         }
       }
       if (hasBash || candidates.size > 0 || moved.size > 0) {
@@ -3231,7 +3328,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       if (scratch.hasBash) {
         for (const sub of guardedSubcallsOf(event.toolName, event.input as Record<string, unknown>, ctx.cwd, event.toolCallId)) {
           if (sub.tool !== "bash") continue;
-          for (const [path, identity] of createdScratch("bash", sub.input, text, scratch.started, [])) sessionScratch.set(path, identity);
+          const rawSubInput = sub.rawCommand ? { command: sub.rawCommand } : sub.input;
+          for (const [path, identity] of createdScratch("bash", rawSubInput, text, scratch.started, [])) sessionScratch.set(path, identity);
         }
       }
     }
@@ -3603,8 +3701,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
         if ((sub.tool === "write" || sub.tool === "edit") && typeof sub.input.path === "string" && sub.input.path) {
           written.push(sub.input.path);
         } else if (sub.tool === "bash" && typeof sub.input.command === "string") {
-          for (const write of shellWrites(sub.input.command, { home: homedir() }).writes) {
-            written.push(sub.cwd !== ctx.cwd && !write.path.startsWith("/") && !write.path.startsWith("~") ? pathResolve(sub.cwd, write.path) : write.path);
+          for (const write of shellWrites(sub.rawCommand ?? sub.input.command, { home: homedir() }).writes) {
+            written.push(sub.execCwd && !write.path.startsWith("/") && !write.path.startsWith("~") ? pathResolve(sub.execCwd, write.path) : write.path);
           }
         }
       }
