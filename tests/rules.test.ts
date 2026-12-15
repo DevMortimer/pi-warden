@@ -7,7 +7,7 @@ import { defaultConfig } from "../src/config.js";
 import type { RulesConfig } from "../src/config.js";
 import type { Judge } from "pi-typesafe";
 import { execFileSync } from "node:child_process";
-import { AGGREGATE_QUESTION, buildRulesRequest, condense, describeRuleSet, formatRuleSetDetails, describeTarget, evaluateRules, gitIgnored, isRuleShaped, LOCATOR_QUESTION, matchGlob, MAX_RULES, parseRules, pathNotes, pathNoteSteer, projectPath, ruleCap, RulesGuard, rulesSteer, RuleStore, skipReason } from "../src/rules.js";
+import { AGGREGATE_QUESTION, buildRulesRequest, condense, describeRuleSet, formatRuleSetDetails, describeTarget, evaluateRules, gitIgnored, isRuleShaped, LOCATOR_QUESTION, matchGlob, MAX_RULES, parseRules, pathNotes, pathNoteSteer, projectPath, ruleCap, RulesGuard, rulesSteer, RuleStore, scoreAnswers, skipReason } from "../src/rules.js";
 import type { RulesVerdict, RuleSet } from "../src/rules.js";
 
 let cwd: string;
@@ -831,4 +831,62 @@ test("RulesGuard: content and rule-set hash cache avoids repeat Jev requests acr
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("scoreAnswers preserves default 0.70 threshold, handles marginal 4-way choice argmax without false findings, and normalizes overflowing or non-finite probabilities", () => {
+  const cfg = rulesConfig();
+  assert.equal(cfg.threshold, 0.7, "default rules.threshold must stay at 0.70");
+
+  const entries = [
+    { key: "rule_marginal", id: "marginal", name: "Marginal 4-way", body: "Rule body." },
+    { key: "rule_clear", id: "clear", name: "Clear violation", body: "Rule body." },
+    { key: "rule_overflow", id: "overflow", name: "Overflow weights", body: "Rule body." },
+    { key: "rule_partial", id: "partial", name: "Partial map", body: "Rule body." },
+    { key: "rule_nonfinite", id: "nonfinite", name: "Non-finite fallback", body: "Rule body." },
+  ];
+
+  const scored = scoreAnswers(
+    {
+      rule_marginal: {
+        type: "choice",
+        choice: "violation",
+        probabilities: { compliant: 0.30, violation: 0.36, not_applicable: 0.26, insufficient_context: 0.08 },
+      },
+      rule_clear: {
+        type: "choice",
+        choice: "violation",
+        probabilities: { compliant: 0.12, violation: 0.78, not_applicable: 0.07, insufficient_context: 0.03 },
+      },
+      rule_overflow: {
+        type: "choice",
+        choice: "violation",
+        probabilities: { compliant: 0.2, violation: 1.6, not_applicable: 0.1, insufficient_context: 0.1 },
+      },
+      rule_partial: {
+        type: "choice",
+        choice: "violation",
+        probabilities: { violation: 0.65 },
+      },
+      rule_nonfinite: {
+        type: "choice",
+        choice: "violation",
+        probabilities: { compliant: 0.2, violation: Number.NaN, not_applicable: 0.1, insufficient_context: 0.1 },
+      },
+    },
+    entries,
+    cfg,
+  );
+
+  const byId = Object.fromEntries(scored.scores.map((s) => [s.id, s]));
+  assert.equal(byId.marginal?.outcome, "violation");
+  assert.equal(byId.marginal?.violation, 0.36);
+  assert.equal(byId.clear?.violation, 0.78);
+  assert.equal(byId.overflow?.violation, 0.8);
+  assert.equal(byId.partial?.violation, 0.65, "partial probability maps must not be inflated to 1.0");
+  assert.equal(byId.nonfinite?.violation, 1, "non-finite probability falls back to choice indicator");
+  assert.deepEqual(
+    scored.findings.map((f) => f.id),
+    ["nonfinite", "overflow", "clear"],
+    "only violations >= 0.70 fire findings; marginal 0.36 and partial 0.65 do not",
+  );
 });

@@ -87,9 +87,9 @@ export interface LocusSummary {
 export interface S1Metadata {
   readonly session_id: string;
   readonly runtime: "mlx" | "onnx";
-  readonly cache_mode: "exact" | "delta" | "miss";
+  readonly cache_mode: "exact" | "delta" | "miss" | "stateless";
   readonly boundary_healed: boolean;
-  readonly page_tier: "L1" | "L2_RAM" | "L3_DISK" | "NEW";
+  readonly page_tier: "L1" | "L2_RAM" | "L3_DISK" | "NEW" | "STATELESS";
   readonly prefix_reuse_tokens: number;
   readonly delta_tokens: number;
   readonly state_tokens: number;
@@ -2441,13 +2441,14 @@ export class WardenS1OnnxEngine {
       }
 
       const tStart = performance.now();
+      const stateless = Boolean(payload.stateless);
       const ephemeralLastChunk = Boolean(payload.ephemeral_last_chunk);
       let inc: {
         prefixReuse: number;
         deltaLen: number;
-        cacheMode: "exact" | "delta" | "miss";
+        cacheMode: "exact" | "delta" | "miss" | "stateless";
         boundaryHealed: boolean;
-        pageTier: "L1" | "L2_RAM" | "L3_DISK" | "NEW";
+        pageTier: "L1" | "L2_RAM" | "L3_DISK" | "NEW" | "STATELESS";
         swapMs: number;
         prefillMs: number;
       } | null = null;
@@ -2455,7 +2456,27 @@ export class WardenS1OnnxEngine {
       let evalChunkReprs: OrtTensorLike | null = null;
       let evalIsEphemeral = false;
 
-      if (ephemeralLastChunk && chunkSpans.length >= 2) {
+      if (stateless) {
+        // Stateless standalone rule checks run on isolated temporary state so they keep standalone calibration and never evict L1 session state.
+        const tPref0 = performance.now();
+        const freshSums: Array<Float64Array | null> = new Array(chunkSpans.length).fill(null);
+        const freshCounts: number[] = new Array(chunkSpans.length).fill(0);
+        const tmpEnc = await this.backend.encodeSlice(ids, null, chunkSpans, freshSums, freshCounts);
+        inc = {
+          prefixReuse: 0,
+          deltaLen: ids.length,
+          cacheMode: "stateless",
+          boundaryHealed: false,
+          pageTier: "STATELESS",
+          swapMs: 0,
+          prefillMs: performance.now() - tPref0,
+        };
+        evalState = tmpEnc.state;
+        evalChunkReprs = tmpEnc.chunkReprs;
+        evalIsEphemeral = true;
+      }
+
+      if (!inc && ephemeralLastChunk && chunkSpans.length >= 2) {
         const prefixSpansRaw = chunkSpans.slice(0, -1);
         const prefixMetaRaw = chunkMeta.slice(0, -1);
         const candTokenStart = chunkSpans[chunkSpans.length - 1]![0];
@@ -3007,7 +3028,7 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
       }
 
       try {
-        if (path === "/v1/systemone") {
+        if (path === "/v1/systemone" || path === "/v1/evaluate") {
           const { response, telemetry } = await engine.evaluate(body, explicitSid);
           sendJson(res, 200, response, {
             "X-Warden-S1-Latency-Ms": String(telemetry.total_ms),

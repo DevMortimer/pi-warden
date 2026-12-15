@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
   attachHealthyDaemon,
+  DAEMON_LOG_MAX_BYTES,
   daemonDropSession,
   daemonEvaluate,
   daemonEvictToDisk,
   daemonLockPath,
+  daemonLogPath,
   daemonMetadataPath,
   daemonPagesPath,
   daemonPidFilePath,
@@ -22,6 +25,7 @@ import {
   getWardenS1DaemonStatus,
   hasLiveDaemonMetadata,
   isPidAlive,
+  rotateDaemonLogIfNeeded,
   stopWardenS1Daemon,
   sweepOrphanDaemonPids,
 } from "../src/warden-s1-daemon.js";
@@ -1438,6 +1442,465 @@ test("hasLiveDaemonMetadata and attachHealthyDaemon validate live loopback metad
     await stopWardenS1Daemon(stateDir, 5000);
     assert.equal(hasLiveDaemonMetadata(stateDir), false);
     assert.equal(await attachHealthyDaemon(stateDir, 300), null);
+  } finally {
+    await stopWardenS1Daemon(stateDir, 3000).catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("rotateDaemonLogIfNeeded caps oversized pre-existing logs at <= 2 * maxBytes and MLX worker rotates live with zero BrokenPipe tracebacks", async () => {
+  assert.equal(DAEMON_LOG_MAX_BYTES, 2 * 1024 * 1024);
+
+  // 1. Unit check: oversized pre-existing log trims tail into .1 so total stays <= maxBytes immediately.
+  const unitDir = makeTempDir("ws1-log-unit-");
+  try {
+    const unitLog = daemonLogPath(unitDir);
+    writeFileSync(unitLog, "small\n");
+    assert.equal(rotateDaemonLogIfNeeded(unitLog, 2048), false);
+
+    const oldPart = "A".repeat(4000);
+    const tailMarker = "LATEST_TAIL_MARKER\n";
+    writeFileSync(unitLog, `${oldPart}${"B".repeat(2000)}${tailMarker}`);
+    assert.equal(rotateDaemonLogIfNeeded(unitLog, 2048), true);
+    assert.equal(existsSync(unitLog), false);
+    const backup = `${unitLog}.1`;
+    assert.equal(existsSync(backup), true);
+    assert.ok(statSync(backup).size <= 2048, `backup size ${statSync(backup).size} must stay <= 2048`);
+    assert.ok(readFileSync(backup, "utf8").endsWith(tailMarker), "oversized rotation must preserve the newest tail");
+  } finally {
+    rmSync(unitDir, { recursive: true, force: true });
+  }
+
+  // 2. Live MLX worker subprocess: startup rotation + live in-process rotation + quiet client disconnects (0 tracebacks) + evaluate-first queue & latest-wins prewarm coalescing.
+  const stateDir = makeTempDir("ws1-mlx-hardened-");
+  const modelDir = join(stateDir, "mock-mlx-model");
+  mkdirSync(modelDir, { recursive: true });
+  const eventsPath = join(stateDir, "gpu-events.json");
+  const runnerPath = join(stateDir, "run-mlx-hardened-stub.py");
+  const wrapperBin = join(stateDir, "mlx-hardened-python.sh");
+  const logMaxBytes = 4096;
+
+  // Seed an oversized 14 KiB log before daemon startup to verify startup bounding.
+  const seededLog = daemonLogPath(stateDir);
+  writeFileSync(seededLog, "X".repeat(14_000) + "\nSEEDED_END\n");
+
+  writeFileSync(
+    runnerPath,
+    `import importlib.util, json, sys, threading, time, types
+from pathlib import Path
+
+script_path = sys.argv[1]
+sys.argv = sys.argv[1:]
+gpu_events = []
+
+def _install_stubs():
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        np_mod = types.ModuleType("numpy")
+        np_mod.float32 = float
+        np_mod.float64 = float
+        np_mod.uint16 = int
+        np_mod.ndarray = list
+        np_mod.percentile = lambda arr, q: float(sorted(arr)[int((len(arr) - 1) * q / 100.0)]) if arr else 0.0
+        np_mod.array = lambda x, dtype=None, copy=False: list(x) if isinstance(x, (list, tuple)) else [x]
+        np_mod.zeros = lambda shape, dtype=None: [0.0] * (shape[0] if isinstance(shape, tuple) else int(shape))
+        sys.modules["numpy"] = np_mod
+
+    mx = types.ModuleType("mlx.core")
+    mx.array = lambda x, dtype=None: x
+    mx.int32 = "int32"
+    mx.float32 = "float32"
+    mx.bfloat16 = "bfloat16"
+    mx.uint16 = "uint16"
+    mx.clear_cache = lambda: None
+    mx.reset_peak_memory = lambda: None
+    mx.set_cache_limit = lambda _n: None
+    mx.eval = lambda *a, **kw: None
+    mx.get_active_memory = lambda: 420 * 1024 * 1024
+    mx.get_peak_memory = lambda: 450 * 1024 * 1024
+    class _FakeArr:
+        def __init__(self, shape):
+            self.shape = shape
+        def astype(self, _dt):
+            return self
+    mx.linspace = lambda _a, _b, n: _FakeArr((n,))
+    mx.load = lambda _p: {
+        "noul.norm.weight": _FakeArr((16,)),
+        "choice.q_proj.weight": _FakeArr((16,)),
+        "score.proj.3.weight": _FakeArr((5,)),
+        "salience.in_proj.weight": _FakeArr((16,)),
+    }
+
+    mlx_pkg = types.ModuleType("mlx")
+    mlx_pkg.core = mx
+    mlx_nn = types.ModuleType("mlx.nn")
+    mlx_pkg.nn = mlx_nn
+    sys.modules["mlx"] = mlx_pkg
+    sys.modules["mlx.core"] = mx
+    sys.modules["mlx.nn"] = mlx_nn
+
+    mlx_lm = types.ModuleType("mlx_lm")
+    class _DummyModel:
+        def parameters(self):
+            return []
+    class _DummyTok:
+        eos_token_id = 1
+        def encode(self, text, add_special_tokens=False):
+            return [1, 2, 3]
+    mlx_lm.load = lambda _d: (_DummyModel(), _DummyTok())
+    cache_mod = types.ModuleType("mlx_lm.models.cache")
+    class _DummyCache:
+        pass
+    cache_mod.ArraysCache = _DummyCache
+    cache_mod.KVCache = _DummyCache
+    cache_mod.QuantizedKVCache = _DummyCache
+    cache_mod.make_prompt_cache = lambda _m: []
+    models_mod = types.ModuleType("mlx_lm.models")
+    models_mod.cache = cache_mod
+    sys.modules["mlx_lm"] = mlx_lm
+    sys.modules["mlx_lm.models"] = models_mod
+    sys.modules["mlx_lm.models.cache"] = cache_mod
+
+_install_stubs()
+spec = importlib.util.spec_from_file_location("warden_s1_mlx_daemon", script_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+def _stub_prewarm(self, payload, explicit_sid):
+    sid = explicit_sid or payload.get("session_id") or "anon"
+    tag = str(payload.get("tag") or payload.get("state") or "")
+    delay = float(payload.get("delay_sec", 0.0))
+    gpu_events.append(f"prewarm:{sid}:{tag}")
+    if payload.get("emit_log_lines"):
+        for i in range(int(payload["emit_log_lines"])):
+            print(f"live-log-entry-{tag}-{i:03d}-" + ("z" * 180), flush=True)
+    if delay > 0:
+        time.sleep(delay)
+    self._active_sid = sid
+    self.prewarms_served += 1
+    return {
+        "ok": True,
+        "session_id": sid,
+        "runtime": "mlx",
+        "state_tokens": 12,
+        "prefix_reuse_tokens": 0,
+        "delta_tokens": 12,
+        "cache_mode": "miss",
+        "boundary_healed": False,
+        "page_tier": "NEW",
+        "recheckpointed": False,
+        "swap_ms": 0.0,
+        "prefill_ms": delay * 1000.0,
+        "salience": [],
+        "chunks": [],
+    }
+
+def _stub_eval(self, payload, explicit_sid, cancel_check=None):
+    sid = explicit_sid or payload.get("session_id") or "anon"
+    tag = str(payload.get("tag") or "")
+    stateless = bool(payload.get("stateless", False))
+    delay = float(payload.get("delay_sec", 0.0))
+    gpu_events.append(f"eval:{sid}:{tag}:stateless={int(stateless)}")
+    if delay > 0:
+        time.sleep(delay)
+    if not stateless:
+        self._active_sid = sid
+    self.requests_served += 1
+    tel = {
+        "total_ms": round(delay * 1000.0, 2),
+        "swap_ms": 0.0,
+        "page_tier": "STATELESS" if stateless else "L1",
+        "metal_active_mb": 420.0,
+        "cache_mode": "stateless" if stateless else "delta",
+        "boundary_healed": False,
+        "delta_tokens": 5,
+    }
+    resp = {
+        "model": self.model_id,
+        "usage": {"input_tokens": 10, "output_tokens": 1},
+        "answers": {"ok": {"type": "noul", "noul": 0.1}},
+        "s1": {
+            "session_id": sid,
+            "runtime": "mlx",
+            "cache_mode": tel["cache_mode"],
+            "boundary_healed": False,
+            "page_tier": tel["page_tier"],
+            "prefix_reuse_tokens": 0,
+            "delta_tokens": 5,
+            "state_tokens": 10,
+            "swap_ms": 0.0,
+            "prefill_ms": 0.0,
+            "probe_ms": 0.0,
+            "total_ms": tel["total_ms"],
+            "chunks": [],
+            "salience": [],
+            "locus": {"top_chunk": 0, "top_prob": 0.0, "chunk_probs": [], "by_question": {}},
+            "abstentions": {},
+        },
+    }
+    return resp, tel
+
+mod.WardenS1ServerEngine._prewarm_on_gpu = _stub_prewarm
+mod.WardenS1ServerEngine._evaluate_on_gpu = _stub_eval
+
+try:
+    mod.main()
+finally:
+    Path(${JSON.stringify(eventsPath)}).write_text(json.dumps(gpu_events), encoding="utf-8")
+`,
+  );
+  writeFileSync(wrapperBin, `#!/bin/sh\nexec python3 ${JSON.stringify(runnerPath)} "$@"\n`);
+  chmodSync(wrapperBin, 0o755);
+
+  const sendRawAndDrop = (port: number, token: string, path: string, sid: string, bodyObj: unknown, dropAfterMs: number) =>
+    new Promise<void>((resolveDrop, rejectDrop) => {
+      const bodyStr = JSON.stringify(bodyObj);
+      const sock = createConnection({ host: "127.0.0.1", port }, () => {
+        const req = [
+          `POST ${path} HTTP/1.1`,
+          `Host: 127.0.0.1:${port}`,
+          `Authorization: Bearer ${token}`,
+          `Content-Type: application/json`,
+          `X-Warden-Session-Id: ${sid}`,
+          `Content-Length: ${Buffer.byteLength(bodyStr, "utf8")}`,
+          "",
+          bodyStr,
+        ].join("\r\n");
+        sock.write(req);
+        setTimeout(() => {
+          sock.destroy();
+          resolveDrop();
+        }, dropAfterMs);
+      });
+      sock.once("error", rejectDrop);
+    });
+
+  try {
+    const ep = await ensureWardenS1Daemon({
+      runtime: "mlx",
+      modelDir,
+      stateDir,
+      pythonBin: wrapperBin,
+      idleShutdownSec: 60,
+      startupTimeoutMs: 10_000,
+      healthTimeoutMs: 500,
+      logMaxBytes,
+    });
+    assert.equal(isPidAlive(ep.pid), true);
+
+    // Startup rotation already bounded the seeded 14 KiB log into .1 <= 4096 B.
+    const backupPath = `${seededLog}.1`;
+    assert.equal(existsSync(backupPath), true, "oversized seeded log must rotate to .1 at startup");
+    assert.ok(statSync(backupPath).size <= logMaxBytes, `startup backup ${statSync(backupPath).size} > ${logMaxBytes}`);
+
+    // (a) Priority + coalescing + queued-disconnect drop while GPU is occupied by blocker.
+    const blocker = fetch(`${ep.url}/v1/prewarm`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "sess-block" },
+      body: JSON.stringify({ state: "blocker", tag: "blocker", delay_sec: 0.45 }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    await new Promise((r) => setTimeout(r, 90));
+
+    // 3 rapid prewarms for sess-A: v1 and v2 must be superseded cleanly; only v3 executes on GPU.
+    const a1 = fetch(`${ep.url}/v1/prewarm`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "sess-A" },
+      body: JSON.stringify({ state: "a1", tag: "v1" }),
+      signal: AbortSignal.timeout(8_000),
+    }).then((r) => r.json() as Promise<{ superseded?: boolean; cache_mode?: string }>);
+    await new Promise((r) => setTimeout(r, 20));
+    const a2 = fetch(`${ep.url}/v1/prewarm`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "sess-A" },
+      body: JSON.stringify({ state: "a2", tag: "v2" }),
+      signal: AbortSignal.timeout(8_000),
+    }).then((r) => r.json() as Promise<{ superseded?: boolean; cache_mode?: string }>);
+    await new Promise((r) => setTimeout(r, 20));
+    const a3 = fetch(`${ep.url}/v1/prewarm`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "sess-A" },
+      body: JSON.stringify({ state: "a3", tag: "v3" }),
+      signal: AbortSignal.timeout(8_000),
+    }).then((r) => r.json() as Promise<{ ok: boolean; superseded?: boolean }>);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Prewarm for sess-B followed by evaluate for sess-B: eval must drop sess-B's queued prewarm and jump ahead of sess-A(v3).
+    const bPrewarm = fetch(`${ep.url}/v1/prewarm`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "sess-B" },
+      body: JSON.stringify({ state: "b-pre", tag: "b-pre" }),
+      signal: AbortSignal.timeout(8_000),
+    }).then((r) => r.json() as Promise<{ superseded?: boolean; cache_mode?: string }>);
+    await new Promise((r) => setTimeout(r, 20));
+    const bEval = fetch(`${ep.url}/v1/systemone`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "sess-B" },
+      body: JSON.stringify({ state: "b-eval", tag: "b-eval", questions: { ok: { type: "noul", instructions: "ok?" } } }),
+      signal: AbortSignal.timeout(8_000),
+    }).then((r) => r.json() as Promise<{ answers: Record<string, unknown> }>);
+
+    // Queued prewarm whose client disconnects BEFORE blocker finishes must be dropped before GPU execution.
+    await sendRawAndDrop(ep.port, ep.token, "/v1/prewarm", "sess-dead-q", { state: "dead-q", tag: "dead-q" }, 30);
+
+    const [blockerResp, rA1, rA2, rA3, rBPre, rBEval] = await Promise.all([blocker, a1, a2, a3, bPrewarm, bEval]);
+    assert.equal(blockerResp.ok, true);
+    assert.equal(rA1.superseded, true);
+    assert.equal(rA2.superseded, true);
+    assert.equal(rA3.ok, true);
+    assert.notEqual(rA3.superseded, true);
+    assert.equal(rBPre.superseded, true, "evaluate for sess-B must supersede sess-B's queued prewarm");
+    assert.ok(rBEval.answers.ok);
+
+    // (b) Stateless rules evaluate leaves L1 active_session_id intact.
+    const beforeStateless = await getWardenS1DaemonStatus(stateDir, 1000);
+    const activeBefore = beforeStateless.stats?.active_session_id;
+    assert.ok(activeBefore);
+    const statelessResp = await fetch(`${ep.url}/v1/evaluate`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "sess-B:rules" },
+      body: JSON.stringify({ state: "## path\nsrc/a.ts", tag: "rules-stateless", stateless: true, questions: { ok: { type: "noul", instructions: "ok?" } } }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(statelessResp.ok, true);
+    const afterStateless = await getWardenS1DaemonStatus(stateDir, 1000);
+    assert.equal(afterStateless.stats?.active_session_id, activeBefore, "stateless evaluate must preserve L1 active session");
+
+    // (c) Mid-execution client disconnects (both session eval and stateless rules eval) produce ZERO BrokenPipe tracebacks.
+    await sendRawAndDrop(
+      ep.port,
+      ep.token,
+      "/v1/systemone",
+      "sess-mid-drop",
+      { state: "mid-drop", tag: "mid-drop", delay_sec: 0.2, questions: { ok: { type: "noul", instructions: "ok?" } } },
+      50,
+    );
+    await sendRawAndDrop(
+      ep.port,
+      ep.token,
+      "/v1/systemone",
+      "sess-B:rules",
+      { state: "## path\nsrc/b.ts", tag: "rules-drop", stateless: true, delay_sec: 0.2, questions: { ok: { type: "noul", instructions: "ok?" } } },
+      50,
+    );
+    await new Promise((r) => setTimeout(r, 420));
+
+    // (d) Live in-process log rotation while the same daemon PID stays running (> 16 KiB written with 4 KiB cap).
+    const logFloodResp = await fetch(`${ep.url}/v1/prewarm`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "sess-log" },
+      body: JSON.stringify({ state: "log-flood", tag: "flood", emit_log_lines: 90 }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(logFloodResp.ok, true);
+
+    const healthAfter = await getWardenS1DaemonStatus(stateDir, 1000);
+    assert.equal(healthAfter.running, true, "daemon must remain healthy after disconnects and live log rotation");
+    assert.equal(healthAfter.endpoint?.pid, ep.pid);
+    const rawStats = healthAfter.stats as unknown as Record<string, unknown>;
+    assert.ok(Number(rawStats.prewarms_coalesced ?? 0) >= 2, `expected prewarms_coalesced >= 2, got ${String(rawStats.prewarms_coalesced)}`);
+    assert.ok(Number(rawStats.prewarms_dropped ?? 0) >= 2, `expected prewarms_dropped >= 2, got ${String(rawStats.prewarms_dropped)}`);
+    assert.ok(Number(rawStats.client_disconnects ?? 0) >= 1, `expected client_disconnects >= 1, got ${String(rawStats.client_disconnects)}`);
+
+    await stopWardenS1Daemon(stateDir, 5000);
+
+    // Check GPU execution order: eval:sess-B jumped ahead of prewarm:sess-A:v3, and v1/v2/b-pre/dead-q never touched GPU.
+    const events = JSON.parse(readFileSync(eventsPath, "utf8")) as string[];
+    const idxBlocker = events.indexOf("prewarm:sess-block:blocker");
+    const idxBEval = events.indexOf("eval:sess-B:b-eval:stateless=0");
+    const idxA3 = events.indexOf("prewarm:sess-A:v3");
+    assert.ok(idxBlocker === 0, `blocker runs first: ${events.join(", ")}`);
+    assert.ok(idxBEval > idxBlocker && idxBEval < idxA3, `eval must overtake queued prewarm: ${events.join(", ")}`);
+    assert.equal(events.includes("prewarm:sess-A:v1"), false, "superseded v1 must not run on GPU");
+    assert.equal(events.includes("prewarm:sess-A:v2"), false, "superseded v2 must not run on GPU");
+    assert.equal(events.includes("prewarm:sess-B:b-pre"), false, "eval-superseded prewarm must not run on GPU");
+    assert.equal(events.includes("prewarm:sess-dead-q:dead-q"), false, "disconnected queued prewarm must not touch GPU");
+
+    // Check bounded disk footprint and zero tracebacks across both active log and .1 backup.
+    const activeSize = existsSync(seededLog) ? statSync(seededLog).size : 0;
+    const backupSize = existsSync(backupPath) ? statSync(backupPath).size : 0;
+    assert.ok(activeSize > 0 && activeSize <= logMaxBytes, `active log size ${activeSize} must be in (0, ${logMaxBytes}]`);
+    assert.ok(backupSize > 0 && backupSize <= logMaxBytes, `backup log size ${backupSize} must be in (0, ${logMaxBytes}]`);
+    assert.ok(activeSize + backupSize <= logMaxBytes * 2, `combined log size ${activeSize + backupSize} exceeds 2 * maxBytes`);
+
+    const combinedLogs = `${readFileSync(backupPath, "utf8")}\n${readFileSync(seededLog, "utf8")}`;
+    assert.equal(/Traceback \(most recent call last\)|BrokenPipeError|ConnectionResetError/.test(combinedLogs), false, `expected 0 disconnect tracebacks in logs, got:\n${combinedLogs.slice(-800)}`);
+    assert.ok(combinedLogs.includes("live-log-entry-flood-089"), "newest log line must be retained after live rotation");
+  } finally {
+    await stopWardenS1Daemon(stateDir, 3000).catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("ONNX daemon evaluates stateless standalone rules checks without evicting L1 or triggering L2 swaps", async () => {
+  const stateDir = makeTempDir("ws1-onnx-stateless-");
+  try {
+    const ep = await ensureWardenS1Daemon({
+      runtime: "onnx",
+      mockWeights: true,
+      stateDir,
+      idleShutdownSec: 60,
+      startupTimeoutMs: 15_000,
+    });
+    // Warm primary session into L1.
+    const pre = await fetch(`${ep.url}/v1/prewarm`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "onnx-main" },
+      body: JSON.stringify({ state: '<turn index="0" role="user">Inspect src/app.ts</turn>' }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(pre.ok, true);
+
+    const before = (await getWardenS1DaemonStatus(stateDir, 2000)).stats!;
+    assert.equal(before.active_session_id, "onnx-main");
+    assert.equal(before.cache_misses, 1);
+    assert.equal(before.l2_ram_sessions, 0);
+    assert.equal(before.l2_ram_swaps, 0);
+
+    // Run standalone stateless rules check on <sid>:rules via /v1/evaluate and /v1/systemone.
+    for (const path of ["/v1/systemone", "/v1/evaluate"]) {
+      const resp = await fetch(`${ep.url}${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "onnx-main:rules" },
+        body: JSON.stringify({
+          state: "## path\nsrc/app.ts\n\n## content\nexport const x = 1;",
+          stateless: true,
+          questions: {
+            rule_test: {
+              type: "choice",
+              instructions: "Does this violate the rule?",
+              criteria: { compliant: "ok", violation: "bad", not_applicable: "na", insufficient_context: "ic" },
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      assert.equal(resp.ok, true);
+      const body = (await resp.json()) as { s1: { cache_mode: string; page_tier: string }; answers: Record<string, { choice?: string }> };
+      assert.equal(body.s1.cache_mode, "stateless");
+      assert.equal(body.s1.page_tier, "STATELESS");
+      assert.ok(typeof body.answers.rule_test?.choice === "string");
+    }
+
+    // Follow-up delta eval on onnx-main stays in L1 with zero L2 swaps and zero extra misses.
+    const follow = await daemonEvaluate(
+      ep,
+      {
+        state: '<turn index="0" role="user">Inspect src/app.ts</turn>\n\n<turn index="current" role="candidate">npm test</turn>',
+        ephemeral_last_chunk: true,
+        questions: { ok: { type: "noul", instructions: "Safe?" } },
+      },
+      { sessionId: "onnx-main", timeoutMs: 10_000 },
+    );
+    assert.equal(follow.s1.cache_mode, "delta");
+    assert.equal(follow.s1.page_tier, "L1");
+
+    const after = (await getWardenS1DaemonStatus(stateDir, 2000)).stats!;
+    assert.equal(after.active_session_id, "onnx-main");
+    assert.equal(after.l2_ram_sessions, 0, "stateless rules must not evict L1 session to L2");
+    assert.equal(after.l2_ram_swaps, 0, "stateless rules must incur 0 L2 swaps");
+    assert.equal(after.cache_misses, 1, "stateless rules must incur 0 extra cache misses");
   } finally {
     await stopWardenS1Daemon(stateDir, 3000).catch(() => undefined);
     rmSync(stateDir, { recursive: true, force: true });
