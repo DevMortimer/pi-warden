@@ -10,41 +10,19 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 ## 2.21.4
 
-### Fixed
-
-- Tightened credential masking (`src/redact.ts`) so code expressions (`new_tokens = min(`, slices like `prompt_ids[1:]`), package version pins (`pkg@1.2.3`), `sk-owner/repo` path slugs, and JSON-escaped prose (`\n`, `\r`, `\t`) no longer trigger false-positive `[redacted]` banners, and stopped arming session `secret` taint when `security.maskOutput: true` already masked every detected credential before the model saw the output (`maskOutput: false` and direct secret-file reads still arm `secret` taint). (#241)
-- Extended pre-execution `tool_call` action, taint, config-write, sensitive-path, and System-0 rules guarding to `agy-bash`, `agy-read`, `agy-edit`, `agy-write` (`edits` and `Target`/`Replacement` shapes), and multi-step batch `work` operations (`run`, `read`, `edit`, `write`, `patch`) while preserving `ctx.cwd` as the project containment root for custom-`cwd` `work` `run` steps, merging subcall judgments worst-case, and requiring every taint-sink step in a batch to pass `taint.jevDeclassify` individually before declassifying `taint-lethal-trifecta`. (#241)
-- Extended `localFastGate` to skip benign `agy-bash` commands and `rm -rf` inside `action.ephemeralRoots`, stripped `pi-warden`'s own static security banners before running offline prompt-injection heuristics on untrusted tool results, kept `scratchPending` bounded and payload-free across blocked calls, and excluded trace/status-only notices from `steer-stats.json` follow/dispute tracking. (#241)
-
-## 2.21.3
-
-### Fixed
-
-- Hardened local Warden-S1 MLX queue scheduling and daemon logging: `/v1/systemone` and `/v1/evaluate` now jump ahead of queued `/v1/prewarm` requests, duplicate session prewarms coalesce latest-wins and drop disconnected or superseded jobs before GPU execution, client socket disconnects exit quietly without `BrokenPipeError` tracebacks, and `warden-s1-daemon.log` rotates at `2 MiB` (`<= 4 MiB` total with `.1`) both at startup and live in-process. (#243)
-- Background Warden-S1 session prewarming now activates lazily only after a session invokes local judgments (while inactive sessions still run local block-stepped chunk compaction past `maxPrefixTokens` with zero daemon calls), and standalone `choice` project-rules checks (`rule_*`, `turn_*`, `rules`, `which_edit`) run statelessly (`stateless: true`) on both MLX and ONNX without `<turn>` score dilution or L1 session eviction while preserving the `0.70` `rules.threshold`. (#243)
-
-## 2.21.2
-
-### Fixed
-
-- Blast-radius escalation and violation aggregation now honor `action.floor: "evidence"` when a judge answers: unconfirmed built-in pattern hits (`violation_<i> <= action.escalationThreshold`) and ephemeral or session-scratch `rm` cleanups (`rm-temp-subtree`, `rm-session-scratch`) no longer override low `irreversible` scores into false holds, built-in pattern escalation caps at `"confirm"` instead of fabricating `"A deny rule matched"` blocks (`"deny"` remains reserved for explicit user `deny` rules), and `/warden test` sets `floor: "level"` so its synthetic demo always shows a hold. (#242)
-- `holds.db` writes `hold_tasks` rows only when `held = 1` (redacted and capped at 4,096 characters), adds composite indexes on `holds(held, tool, timestamp)` and `holds(project_root, held, timestamp)`, cleans legacy unheld `hold_tasks` rows and bounds non-regretted `held = 0` rows without running a blocking startup `VACUUM`, prunes `holds/*.jsonl` files older than 90 days (or past 5,000 files) in a throttled background sweep, and unifies `rulesLogPath` and `loopsPath` across linked git worktrees via `canonicalProjectRoot` with backwards-compatible legacy log reads. (#244)
-
-## 2.21.1
-
-### Fixed
-
-- `warden_remember` no longer rejects explicit lesson calls containing uppercase labels like `MODEL:` or `STATUS:`, preserves abbreviations (`e.g.`, `i.e.`, `vs.`), dotfiles, and up to two concise sentences within the 160-character cap without silent half-sentence truncation, and refuses three or more sentences with an explicit count message. (#245)
-- `makeAttempt` folds SHA-256 digests of tool-result image blocks into `outputKey` so re-reading an updated screenshot at the same path no longer triggers false `repeat` or `stuck` warnings while identical image re-reads still match. (#245)
-- `writeUserConfig` and `setUserSetting` refuse to overwrite an existing malformed `config.json` (keeping `loadConfig` fail-open at runtime), and pressing `q` while editing a text draft in `ConfigPanel` appends `q` instead of closing the panel. (#245)
-- `steerOutcome` tracks `cause` and `prose` outcomes in `steer-stats.json`, and `/warden improve` writes `pi-warden.md.bak-<timestamp>` backups under `<agent dir>/pi-warden/backups/<project hash>/` instead of leaving untracked backup files in the repository root. (#245)
-
-## 2.21.0
-
 ### Added
 
-- Opt-in interactive `/warden status menu` (overview of protection, session activity, and full diagnostic browser) and `/warden status full` (direct 5-section diagnostic picker) with keyboard navigation, single-`Esc` exit from `status full`, `ctx.signal` cancellation, and lazy one-time Warden-S1 discovery hint consumption when `Diagnostics` opens; plain `/warden status` keeps its single scrollback diagnostic report unchanged. (#240)
-- `ConfigPanel` aligns key and value columns across top-level and nested settings, highlights the selected key in accent color, moves the mode label into the header, and shows a `· N unsaved` warning badge when edits are staged. (#240)
+- **Interactive `/warden status menu` and `/warden status full`:** Browse protection status, session activity, and all five diagnostic sections with the keyboard (`Esc` exits cleanly, and plain `/warden status` keeps its single scrollback summary unchanged). (#240)
+- **Cleaner `/warden config` layout:** Aligned setting keys and values into clean columns across top-level and nested sections, highlighted the active row, and added an unsaved-changes badge in the header. (#240)
+
+### Fixed
+
+- **Fewer false secret alerts and taint lockouts:** Code calls and slices (`new_tokens = min(`, `prompt_ids[1:]`), package version pins (`pkg@1.2.3`), `sk-owner/repo` slugs, and JSON-escaped prose (`\n`, `\r`, `\t`) are no longer mistaken for credentials. When `security.maskOutput` (`true` by default) masks a secret before the model sees it, the session is no longer locked into `secret` taint (unmasked outputs and direct reads of `.env` or SSH keys still arm taint). (#241, #249)
+- **Full pre-execution guard coverage for `agy-*` and batch `work` tools:** Action holds, taint checks, config-write blocks, sensitive-path notices, and project rules now inspect `agy-bash`, `agy-read`, `agy-edit`, `agy-write`, and multi-step `work` batches before execution. Custom `cwd` values on `work` `run` steps cannot bypass project-root containment, multi-step verdicts keep the strictest score, and taint declassification requires every sink step in a batch to clear individually. (#241, #249)
+- **Honored `action.floor: "evidence"` on pattern hits:** When a judge answers with low risk, unconfirmed built-in pattern hits and scratch/temp `rm` cleanups no longer force unnecessary holds, and built-in escalations cap at `"confirm"` instead of reporting a `"deny"` rule match. (#242, #247)
+- **Faster, quieter local Warden-S1 daemon:** Live `/v1/systemone` and `/v1/evaluate` checks now jump ahead of queued background prewarms, duplicate prewarms coalesce and skip sessions that never use local judgments, client disconnects no longer spam `BrokenPipeError` tracebacks, `warden-s1-daemon.log` rotates automatically at `2 MiB` (`4 MiB` max), and standalone project-rules checks run statelessly on both MLX and ONNX for sharper scores without evicting the active session cache. (#243, #248)
+- **Bounded `holds.db` disk usage and shared worktree logs:** `holds.db` now stores task text only for actual holds (redacted and capped at 4 KB), indexes hold lookups, prunes `holds/*.jsonl` logs older than 90 days in the background, and shares project rules and loop logs across linked git worktrees. (#244, #247)
+- **Everyday reliability fixes:** `warden_remember` accepts uppercase labels (`MODEL:`, `STATUS:`) and abbreviations (`e.g.`, `i.e.`, `vs.`) without cutting sentences in half; re-reading an updated screenshot at the same file path no longer triggers false `repeat`/`stuck` warnings; config writes refuse to overwrite a malformed `config.json`; typing `q` inside a `/warden config` text field edits the draft instead of closing the panel; `/warden improve` keeps backups in `<agent dir>/pi-warden/backups/` instead of the repo root; and `steer-stats.json` tracks `cause`/`prose` outcomes while skipping status-only notices the model never sees. (#241, #245, #246, #249)
 
 ## 2.20.2
 
