@@ -287,3 +287,60 @@ test("metric key=number pairs after token labels are not secrets; real token ass
     assert.ok(maskSecrets(real).masked >= 1, `${real} must still be masked`);
   }
 });
+
+test("field code expressions, version pins, owner/repo slugs, and JSON-escaped prose are not masked; real credentials stay masked", () => {
+  const benign = [
+    "new_tokens = min(16, max_tokens)",
+    "new_tokens = min(16, max(r.p.max_tokens - len(r.gen) for r in group))",
+    "new_tokens = min(1024, max_tokens)",
+    "new_tokens = min(CHUNK_SIZE, max_tokens)",
+    "args.max_tokens = max(2048, min_len)",
+    "tokens = list(range(100))",
+    "tokens = tuple(ids[:10])",
+    "tokens = encode_text_v2(text)",
+    "token_cols = arr[:, 1:]",
+    "token_cols = X_train[:, 1:]",
+    "token_cols = data_2d[:, 1:]",
+    "token_cols = [token_col_1, token_col_2]",
+    "token_cols = [c for c in cols if c.startswith(\"tok\")]",
+    "values, tokens = prompt_ids[1:], row[\"completion_input_ids\"]",
+    "tokenspeed-triton==0.2.0",
+    "tokenspeed-triton==0.2.0+cu124",
+    "tokenspeed-triton==0.2.0.post1",
+    "sk-shreyas18/repo-name",
+    "\"id\": \"sk-shreyas18/sk-eval-model-v1-4bit\"",
+    "sk-shreyas18-orgname/repo-name",
+    "\"Authorization:\\n  Bearer policy...\"",
+    "\"Authorization:\\nBearer policy\"",
+    "\"Authorization:\\r\\n  Bearer PolicyHeader\"",
+    "\"token:\\n\\nProject structure and requirements\"",
+    "\"token:\\tSomeValue123\"",
+    "\"rollout_max_tokens: 1536\\nrollout_max_episode_tokens: 2048\"",
+  ];
+  for (const sample of benign) {
+    assert.deepEqual(findSecrets(sample), [], `${sample} must not match findSecrets`);
+    assert.deepEqual(maskSecrets(sample), { text: sample, masked: 0 }, `${sample} must pass unmasked`);
+  }
+
+  const jobToken = ["k7Rm2Qx9Lp4Ns8Vt", "1Wd6Yc3Zb5Hf7Jg0"].join("");
+  const skKey = ["sk-", "live7Qx2Lm9Rt4Vk8Np3Wd6Hz1"].join("");
+  const ghpKey = ["ghp_", "Qk7mZ2pR9vT4xL8nW3sY6bD1cF5hJ0aM"].join("");
+  const jwt = ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "0x3f9c2b7a1d4e8f6a2b5c9d7e1f4a8b6c"].join(".");
+  const bearerToken = ["Rt9Vk4Np8W", "d3Hz6Jc1Qx"].join("");
+  const pem = ["-----BEGIN RSA PRIVATE KEY-----", "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7", "-----END RSA PRIVATE KEY-----"].join("\n");
+
+  for (const [label, text, raw] of [
+    ["job token assignment", `DEPLOY_JOB_TOKEN=${jobToken}`, jobToken],
+    ["sk key", `OPENAI_API_KEY=${skKey}`, skKey],
+    ["github token", `TOKEN=${ghpKey}`, ghpKey],
+    ["bearer jwt", `Authorization: Bearer ${jwt}`, jwt],
+    ["json-escaped trailing newline keeps bearer token masked", `"Authorization: Bearer ${bearerToken}\\nHost: api.example.com"`, bearerToken],
+    ["json-escaped trailing newline keeps assignment masked", `"API_KEY=${jobToken}\\nNEXT=1"`, jobToken],
+    ["url password", `postgres://svc:${bearerToken}@db.internal:5432/app`, bearerToken],
+    ["pem private key", pem, pem],
+  ] as const) {
+    const res = maskSecrets(text);
+    assert.ok(res.masked >= 1, `${label} must be masked`);
+    assert.equal(res.text.includes(raw), false, `${label} must not leak raw credential`);
+  }
+});

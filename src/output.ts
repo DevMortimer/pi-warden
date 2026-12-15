@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ask, choice, noul } from "pi-typesafe";
 import type { IntegrationErrorCode, Judge } from "pi-typesafe";
+import { inEphemeralRoot, realTarget, resolveActionPath, resolveEphemeralRoots, underPath } from "./action-paths.js";
 import type { ContextConfig, SecurityConfig } from "./config.js";
 import { formatExcerpt, formatQuestion } from "./excerpt.js";
 import type { OutputFormat } from "./excerpt.js";
@@ -11,8 +12,8 @@ import { stripShellComments } from "./guard.js";
 import type { TaskMessage } from "./guard.js";
 import { findSecrets, partitionSecrets, redact, secretFingerprint, secretIds } from "./redact.js";
 import { projectPath } from "./rules.js";
-import { classifyTaintSource, detectOfflineInjection } from "./taint.js";
-import { commandOf } from "./tools.js";
+import { classifyTaintSource, detectOfflineInjection, stripWardenBanners } from "./taint.js";
+import { commandOf, inputPathOf } from "./tools.js";
 
 export type Retention = "all" | "errors_and_summary" | "summary_only";
 
@@ -128,7 +129,7 @@ const retentionQuestion = {
 };
 
 function sample(text: string): string {
-  const safe = redact(text);
+  const safe = redact(stripWardenBanners(text));
   const omitted = "\n[unsampled middle]\n";
   const keep = Math.floor((6000 - omitted.length) / 2);
   return safe.length <= 6000 ? safe : `${safe.slice(0, keep)}${omitted}${safe.slice(-keep)}`;
@@ -182,23 +183,38 @@ const LOCAL_FILE_TOOLS = new Set([
 const LOCAL_LIST_TOOLS = new Set(["grep", "find", "ls"]);
 
 export function hasSuspiciousOutputCue(text: string): boolean {
-  if (!text) return false;
-  return detectOfflineInjection(text) !== undefined || SUSPICIOUS_OUTPUT_CUE_RE.test(text);
-}
-
-function inputPathOf(input: Record<string, unknown>): string {
-  for (const key of ["path", "file_path", "Path"]) {
-    const value = input[key];
-    if (typeof value === "string" && value.trim().length > 0) return value.trim();
-  }
-  return "";
+  const cleaned = stripWardenBanners(text);
+  if (!cleaned) return false;
+  return detectOfflineInjection(cleaned) !== undefined || SUSPICIOUS_OUTPUT_CUE_RE.test(cleaned);
 }
 
 function isPathInsideCwd(rawPath: string, cwd: string, allowRoot: boolean): boolean {
   const trimmed = rawPath.trim();
   if (!trimmed) return false;
-  if (projectPath(trimmed, cwd) !== undefined) return true;
-  return allowRoot && resolve(cwd, trimmed) === resolve(cwd);
+  const resolved = resolveActionPath(trimmed, cwd);
+  if (projectPath(resolved, cwd) !== undefined) return true;
+  return allowRoot && resolved === resolve(cwd);
+}
+
+function isTrustedLocalPath(
+  rawPath: string,
+  cwd: string,
+  allowRoot: boolean,
+  resolvedEphemeralRoots: readonly string[],
+): boolean {
+  if (isPathInsideCwd(rawPath, cwd, allowRoot)) return true;
+  if (!resolvedEphemeralRoots.length) return false;
+  const resolved = resolveActionPath(rawPath, cwd);
+  const real = realTarget(resolved);
+  if (!real) return false;
+  // Hermetic harnesses sometimes place $HOME inside /tmp; a file directly under $HOME outside
+  // an explicit home-scoped root (such as ~/scratch) must not inherit /tmp's ephemeral trust.
+  const homeReal = realTarget(homedir());
+  const insideHome = homeReal !== undefined && underPath(real, homeReal);
+  const applicable = insideHome
+    ? resolvedEphemeralRoots.filter(root => !underPath(homeReal, root))
+    : resolvedEphemeralRoots;
+  return inEphemeralRoot(resolved, applicable, cwd);
 }
 
 function isTrustedLocalShellCommand(
@@ -216,7 +232,8 @@ function isTrustedLocalShellCommand(
 function isTrustedWorkBatch(
   input: Record<string, unknown>,
   cwd: string,
-  allowHosts?: readonly string[],
+  allowHosts: readonly string[] | undefined,
+  resolvedEphemeralRoots: readonly string[],
 ): boolean {
   if (!Array.isArray(input.steps) || input.steps.length === 0) return false;
   for (const rawStep of input.steps) {
@@ -225,17 +242,17 @@ function isTrustedWorkBatch(
     const op = typeof step.op === "string" ? step.op.trim() : "";
     if (op === "read" || op === "edit" || op === "write") {
       const rawPath = inputPathOf(step);
-      if (!rawPath || !isPathInsideCwd(rawPath, cwd, false)) return false;
+      if (!rawPath || !isTrustedLocalPath(rawPath, cwd, false, resolvedEphemeralRoots)) return false;
     } else if (op === "search") {
       const rawPath = inputPathOf(step);
-      if (rawPath && !isPathInsideCwd(rawPath, cwd, true)) return false;
+      if (rawPath && !isTrustedLocalPath(rawPath, cwd, true, resolvedEphemeralRoots)) return false;
     } else if (op === "run") {
       const command = typeof step.command === "string" ? step.command.trim() : "";
       if (!command) return false;
       let stepCwd = cwd;
       if (step.cwd !== undefined) {
-        if (typeof step.cwd !== "string" || !isPathInsideCwd(step.cwd, cwd, true)) return false;
-        stepCwd = resolve(cwd, step.cwd);
+        if (typeof step.cwd !== "string" || !isTrustedLocalPath(step.cwd, cwd, true, resolvedEphemeralRoots)) return false;
+        stepCwd = resolveActionPath(step.cwd, cwd);
       }
       if (!isTrustedLocalShellCommand("bash", { command }, command, stepCwd, allowHosts)) return false;
     } else {
@@ -250,21 +267,23 @@ export function isTrustedLocalOutputSource(
   input: Record<string, unknown>,
   cwd: string,
   allowHosts?: readonly string[],
+  ephemeralRoots?: readonly string[],
 ): boolean {
+  const resolvedRoots = resolveEphemeralRoots(ephemeralRoots);
   if (LOCAL_FILE_TOOLS.has(toolName)) {
     const rawPath = inputPathOf(input);
-    return rawPath.length > 0 && isPathInsideCwd(rawPath, cwd, false);
+    return rawPath.length > 0 && isTrustedLocalPath(rawPath, cwd, false, resolvedRoots);
   }
   if (LOCAL_LIST_TOOLS.has(toolName)) {
     const rawPath = inputPathOf(input);
     if (!rawPath) return true;
-    return isPathInsideCwd(rawPath, cwd, true);
+    return isTrustedLocalPath(rawPath, cwd, true, resolvedRoots);
   }
   if (toolName === "work") {
-    return isTrustedWorkBatch(input, cwd, allowHosts);
+    return isTrustedWorkBatch(input, cwd, allowHosts, resolvedRoots);
   }
   const view = commandOf(toolName, input);
-  if (view) {
+  if (view && view.command.trim().length > 0) {
     return isTrustedLocalShellCommand(toolName, input, view.command, cwd, allowHosts);
   }
   return false;

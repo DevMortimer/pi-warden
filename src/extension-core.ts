@@ -28,14 +28,15 @@ import type { ToolCallRef } from "./action-guard.js";
 import { ArmingTracker, unparseableArmingRules } from "./arming.js";
 import * as configModule from "./config.js";
 import { applyUserOverrides, defaultConfig, getNestedValue, isMode, loadConfig, loosenNotice, loosenedChecks, readLoosenRecord, readProjectConfig, readUserConfigFile, writeLoosenRecord, PACKAGE_NAME, parseConfigValue, PROJECT_CONFIG_FILE, projectConfigPath, readUserConfig, setNestedValue, userConfigPath, writeUserConfig } from "./config.js";
-import type { WardenConfig, WardenMode } from "./config.js";
+import type { ActionGuardConfig, WardenConfig, WardenMode } from "./config.js";
 import { checkSkipReason, classifyToolResult, doneNudge, doneNoteLine, DONE_NOTE_TYPE, emptyEvidence, evaluateDone, finalAssistantText, formatDone, isVisualCheck, localUrl, needsDoneCheck, projectCheckCommand, recordOutcome as recordDoneOutcome, recordUi } from "./done.js";
 import type { DoneNote, RunEvidence } from "./done.js";
 import { causeNudge, causePreFilter, emptyCauseActivity, evaluateCause, formatCause, recordCauseActivity } from "./cause.js";
 import type { CauseActivity, CauseStore } from "./cause.js";
 import { CONFIG_HOLD_ID, configWriteTargets, createdScratch, describeAsked, evaluateAction, formatVerdictTokens, higher, inertPathRules, intentSteer, isReadOnlyCommand, largeOutputNotice, movedInTargets, offTaskSteer, pruneScratch, scratchCandidates, SCRATCH_PATHS_ENV, scratchPaths, scoreFreeReason, shouldProceedMessage, SLOP_LABELS, SteerRepeatWindow, steerReason, stripDataText, unknownExemptIds, wardenHostPaths, writeSinkTargets, isVisibleCommand } from "./guard.js";
 import type { Level, PatternHit, PreviousAction, ScratchIdentity, SlopSymptom, TaskMessage, Verdict } from "./guard.js";
-import { commandOf } from "./tools.js";
+import { commandOf, guardedSubcallsOf, inputPathOf, isFileReadTool, isFileWriteTool, isToolGuarded } from "./tools.js";
+import type { GuardedSubcall } from "./tools.js";
 import { mergeWrites, shellWrites } from "./shell-writes.js";
 import type { ShellSkip, ShellWrite } from "./shell-writes.js";
 import { formatHolds, HoldLedger, HoldLog, holdLogPath, mutatingCall, outcomeNote, regretsAt, textRegrets } from "./holds.js";
@@ -48,7 +49,7 @@ import type { FilterResult } from "./filter.js";
 import type { OutputVerdict } from "./output.js";
 import { classifyRecall, detectSearchTool, recallInstruction } from "./recall.js";
 import type { SearchTool } from "./recall.js";
-import { maskSecrets, redact } from "./redact.js";
+import { findSecrets, maskSecrets, partitionSecrets, redact } from "./redact.js";
 import { askChunks, formatRules, pathNoteSteer, projectPath, questionLimit, RulesGuard, rulesSteer, RULES_FILE, FALLBACK_FILES, turnRulesFor } from "./rules.js";
 import type { RulesVerdict } from "./rules.js";
 import { evaluateTurnRun, SHELL_RULES_CHECKS, snapshotTree, turnSteer } from "./turn-rules.js";
@@ -107,7 +108,7 @@ import type { PanelController, PanelUi } from "./panel-core.js";
 import { Trace, actionDetails, causeDetails, doneDetails, proseDetails, rulesDetails, runawayDetails, stuckDetails } from "./trace.js";
 import type { GuardName, TraceEntry } from "./trace.js";
 import { TraceFile, judgmentsState, traceDir, traceFilePath } from "./trace-file.js";
-import { formatTaintStatus, TaintMonitor } from "./taint.js";
+import { classifyTaintSink, formatTaintStatus, TaintMonitor } from "./taint.js";
 import { actionTokens, DEFAULT_TEMPLATES, LEVEL_COLOR, pickSentenceTemplate, proseTokens, renderTemplate, rulesTokens, SENTENCE_TEMPLATES, TOKEN_NAMES } from "./widget.js";
 import type { statusWidget } from "./widget-render.js";
 import { createSupervisionHandler } from "./supervision-handler.js";
@@ -362,6 +363,113 @@ function agentDeliveryVerdict(verdict: Verdict): Verdict {
   const deliveryVerdict: Verdict = { ...verdict, reasons };
   if (verdict.offTaskTraceOnly) delete deliveryVerdict.offTaskSteer;
   return deliveryVerdict;
+}
+
+const VERDICT_LEVEL_RANK: Readonly<Record<Level, number>> = { allow: 0, warn: 1, confirm: 2, deny: 3 };
+const VERDICT_SOURCE_RANK: Readonly<Record<Verdict["source"], number>> = { skipped: 0, "read-only": 1, pattern: 2, error: 3, typesafe: 4 };
+
+function adaptActionConfig(
+  base: ActionGuardConfig,
+  originalTool: string,
+  canonicalTool: string,
+  timeoutMs: number,
+  forceInclude: boolean,
+  disableAsk: boolean,
+): ActionGuardConfig {
+  const needsTool = (forceInclude || originalTool !== canonicalTool) && !base.tools.includes(canonicalTool);
+  const needsPathRules = originalTool !== canonicalTool
+    && base.pathRules.some(rule => rule.tools.includes(originalTool) && !rule.tools.includes(canonicalTool));
+  if (!needsTool && !needsPathRules && timeoutMs === base.timeoutMs && !disableAsk) return base;
+  return {
+    ...base,
+    timeoutMs,
+    ...(needsTool ? { tools: [...base.tools, canonicalTool] } : {}),
+    ...(needsPathRules ? {
+      pathRules: base.pathRules.map(rule => (
+        rule.tools.includes(originalTool) && !rule.tools.includes(canonicalTool)
+          ? { ...rule, tools: [...rule.tools, canonicalTool] }
+          : rule
+      )),
+    } : {}),
+    ...(disableAsk ? { ask: { enabled: false } } : {}),
+  };
+}
+
+/** Combine per-step verdicts of a projected tool call (`agy-*` or batch `work`) into one verdict labeled with the original tool. */
+function mergeSubcallVerdicts(verdicts: readonly Verdict[], originalTool: string): Verdict {
+  const first = verdicts[0]!;
+  if (verdicts.length === 1) {
+    return first.summary.tool === originalTool ? first : { ...first, summary: { ...first.summary, tool: originalTool } };
+  }
+  let primary = first;
+  for (let i = 1; i < verdicts.length; i++) {
+    const candidate = verdicts[i]!;
+    const lvlDiff = VERDICT_LEVEL_RANK[candidate.level] - VERDICT_LEVEL_RANK[primary.level];
+    if (lvlDiff > 0 || (lvlDiff === 0 && VERDICT_SOURCE_RANK[candidate.source] > VERDICT_SOURCE_RANK[primary.source])) {
+      primary = candidate;
+    }
+  }
+  const patterns: PatternHit[] = [];
+  const reasons = [...primary.reasons];
+  const slopSymptoms: SlopSymptom[] = [];
+  const slopReasons: string[] = [];
+  let maxSecurityRisk = primary.judgment?.securityRisk;
+  let judgment = primary.judgment;
+  let approvedByUser = primary.approvedByUser;
+  let approvalError = primary.approvalError;
+  let intentMismatch = primary.intentMismatch;
+  let shouldProceedSteer = primary.shouldProceedSteer;
+  let largeOutputFamily = primary.largeOutputFamily;
+  let error = primary.error;
+  let errorCode = primary.errorCode;
+
+  for (const v of verdicts) {
+    patterns.push(...v.patterns);
+    if (v !== primary) {
+      for (const reason of v.reasons) {
+        if (!reasons.includes(reason)) reasons.push(reason);
+      }
+    }
+    if (v.slopSymptoms) {
+      for (const symptom of v.slopSymptoms) {
+        if (!slopSymptoms.includes(symptom)) slopSymptoms.push(symptom);
+      }
+    }
+    if (v.slopReasons) {
+      for (const reason of v.slopReasons) {
+        if (!slopReasons.includes(reason)) slopReasons.push(reason);
+      }
+    }
+    if (v.judgment) {
+      judgment ??= v.judgment;
+      if (v.judgment.securityRisk !== undefined && (maxSecurityRisk === undefined || v.judgment.securityRisk > maxSecurityRisk)) {
+        maxSecurityRisk = v.judgment.securityRisk;
+      }
+    }
+    if (v.approvedByUser) approvedByUser = true;
+    if (!approvalError && v.approvalError) approvalError = v.approvalError;
+    if (v.intentMismatch) intentMismatch = true;
+    if (v.shouldProceedSteer) shouldProceedSteer = true;
+    if (!largeOutputFamily && v.largeOutputFamily) largeOutputFamily = v.largeOutputFamily;
+    if (!error && v.error) { error = v.error; errorCode = v.errorCode; }
+  }
+  const mergedJudgment = judgment && maxSecurityRisk !== undefined && judgment.securityRisk !== maxSecurityRisk
+    ? { ...judgment, securityRisk: maxSecurityRisk }
+    : judgment;
+  return {
+    ...primary,
+    summary: { ...primary.summary, tool: originalTool },
+    patterns,
+    reasons,
+    ...(mergedJudgment ? { judgment: mergedJudgment } : {}),
+    ...(slopSymptoms.length ? { slopSymptoms, slopReasons } : {}),
+    ...(approvedByUser ? { approvedByUser } : {}),
+    ...(approvalError ? { approvalError } : {}),
+    ...(intentMismatch ? { intentMismatch } : {}),
+    ...(shouldProceedSteer ? { shouldProceedSteer } : {}),
+    ...(largeOutputFamily ? { largeOutputFamily } : {}),
+    ...(error ? { error, ...(errorCode ? { errorCode } : {}) } : {}),
+  };
 }
 
 function clip(text: string): string {
@@ -816,8 +924,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   // Paths an earlier call moved or linked data into, under a volatile temp root or a declared scratch root. A later rm
   // of a path equal to, inside, or above one of these is never released, whatever created it.
   const sessionMovedIn = new Set<string>();
-  // Per tool call id: when it started and the temp paths it may create that did not exist yet.
-  const scratchPending = new Map<string, { started: number; candidates: string[]; moved: string[] }>();
+  // Per tool call id: when it started and the temp paths each canonical subcall may create that did not exist yet.
+  const scratchPending = new Map<string, { started: number; entries: Array<{ tool: string; input: Record<string, unknown>; candidates: string[]; moved: string[] }> }>();
   const wakePolicy = new WakePolicy(0);
   const runaway = new RunawayMonitor();
   // Runs stopped by the runaway guard for the current user prompt; the first one gets a recovery turn, later ones wait for the user.
@@ -2245,25 +2353,37 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   pi.on("tool_call", async (event, ctx) => {
     const config = configFor(ctx);
     if (!config.enabled) return;
-    const cmdView = commandOf(event.toolName, event.input as Record<string, unknown>);
-    const mutatesWorkingTree = event.toolName === "write" || event.toolName === "edit"
-      || (cmdView !== undefined && (!cmdView.shell || !isReadOnlyCommand(cmdView.command)));
-    if (config.stuck.enabled && config.stuck.editRevert && (event.toolName === "write" || event.toolName === "edit")) {
-      const rawPath = typeof (event.input as Record<string, unknown>).path === "string" ? (event.input as Record<string, unknown>).path as string : "";
-      if (rawPath.trim()) {
+    const rawInput = event.input as Record<string, unknown>;
+    const subcalls = guardedSubcallsOf(event.toolName, rawInput, ctx.cwd, event.toolCallId);
+    const mutatesWorkingTree = subcalls.some(sub => {
+      if (sub.tool === "write" || sub.tool === "edit") return true;
+      const view = commandOf(sub.tool, sub.input);
+      return view !== undefined && (!view.shell || !isReadOnlyCommand(view.command));
+    });
+    if (config.stuck.enabled && config.stuck.editRevert && isFileWriteTool(event.toolName)) {
+      const rawPath = inputPathOf(rawInput);
+      if (rawPath) {
         const preHash = hashFileForRevert(pathResolve(ctx.cwd, rawPath));
         if (preHash) preEditHashes.set(event.toolCallId, preHash);
       }
     }
     const callOutcome = await (async (): Promise<{ block: true; reason: string } | undefined> => {
-    if (event.toolName === "bash" || event.toolName === "write") scratchPending.set(event.toolCallId, { started: Date.now(), candidates: scratchCandidates(event.toolName, event.input as Record<string, unknown>, ctx.cwd), moved: event.toolName === "bash" ? movedInTargets(event.toolName, event.input as Record<string, unknown>, ctx.cwd, sessionScratchPaths) : [] });
+    const scratchEntries = subcalls
+      .filter(sub => sub.tool === "bash" || sub.tool === "write")
+      .map(sub => ({
+        tool: sub.tool,
+        input: sub.input,
+        candidates: scratchCandidates(sub.tool, sub.input, sub.cwd),
+        moved: sub.tool === "bash" ? movedInTargets(sub.tool, sub.input, sub.cwd, sessionScratchPaths) : [],
+      }));
+    if (scratchEntries.length) scratchPending.set(event.toolCallId, { started: Date.now(), entries: scratchEntries });
     // ── Conscience: track tool attempts on the selected capability ──
     if (config.conscience.enabled && selectedCapability && !triggerConsumed) {
       if (selectedCapability.kind === "tool" && event.toolName === selectedCapability.id) {
         pendingCapability = { kind: "tool", id: event.toolName };
         record(ctx, config, "conscience", `tool_attempted: ${event.toolName}`, ["trigger: tool_call", `capability: ${selectedCapability.id}`]);
-      } else if (selectedCapability.kind === "skill" && event.toolName === "read") {
-        const rawPath = String((event.input as Record<string, unknown>).path ?? "");
+      } else if (selectedCapability.kind === "skill" && isFileReadTool(event.toolName)) {
+        const rawPath = inputPathOf(rawInput);
         if (rawPath.includes(selectedCapability.id)) {
           pendingCapability = { kind: "skill", id: selectedCapability.id };
           record(ctx, config, "conscience", `read_observed: ${selectedCapability.id}`, ["trigger: tool_call", `path: ${redact(rawPath)}`]);
@@ -2285,7 +2405,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const taintCheck = config.taint.enabled
       ? taintMonitor.checkSink({
           tool: event.toolName,
-          input: event.input as Record<string, unknown>,
+          input: rawInput,
           cwd: ctx.cwd,
           config: config.taint,
           ephemeralRoots: config.action.ephemeralRoots,
@@ -2294,7 +2414,13 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
         })
       : undefined;
     const taintActive = taintCheck !== undefined && (taintCheck.decision === "hold" || taintCheck.decision === "warn");
-    if ((!config.action.enabled || !config.action.tools.includes(event.toolName)) && !taintActive) return;
+    const activeSubcalls = config.action.enabled
+      ? subcalls.filter(sub => isToolGuarded(event.toolName, sub.tool, config.action.tools))
+      : [];
+    if (activeSubcalls.length === 0 && !taintActive) return;
+    const inspectTargets: GuardedSubcall[] = activeSubcalls.length > 0
+      ? activeSubcalls
+      : [{ id: event.toolCallId, tool: event.toolName, input: rawInput, cwd: ctx.cwd }];
     stats.inspected++;
     // First-run warning: no project rules file resolved, one time per session.
     if (!warnedMissingRules && config.rules.enabled) {
@@ -2314,21 +2440,22 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     // targets that match a when.edited glob also arm. This is session state, not a per-call verdict — it runs
     // before the action guard so the armed check on a later command sees the preparation.
     if (config.action.armingRules.length > 0) {
-      const inputPath = typeof (event.input as Record<string, unknown>).path === "string" ? (event.input as Record<string, unknown>).path as string : undefined;
-      const armCmd = commandOf(event.toolName, event.input as Record<string, unknown>)?.command;
-      // Parity with checkArmed: strip data text before extracting write-sink targets so a redirect
-      // mentioned inside a data heredoc (no shell sink) does not arm, but a real redirect in an executed
-      // heredoc or plain command does.
-      const sinks = armCmd ? writeSinkTargets(stripDataText(armCmd).text) : undefined;
-      arming.arm(event.toolName, inputPath, ctx.cwd, sinks);
+      for (const sub of activeSubcalls) {
+        const inputPath = typeof sub.input.path === "string" ? sub.input.path : undefined;
+        const armCmd = commandOf(sub.tool, sub.input)?.command;
+        // Parity with checkArmed: strip data text before extracting write-sink targets so a redirect
+        // mentioned inside a data heredoc (no shell sink) does not arm, but a real redirect in an executed
+        // heredoc or plain command does.
+        const sinks = armCmd ? writeSinkTargets(stripDataText(armCmd).text) : undefined;
+        arming.arm(sub.tool, inputPath, sub.cwd, sinks);
+      }
     }
     const task = latestUserPrompt(ctx);
     const judge = judgeFor(config);
     const siblings = siblingToolCalls(ctx);
-    const call = { id: event.toolCallId, tool: event.toolName, input: event.input };
     // Index command writes its own output files — exempt them from the action guard.
-    if (indexRunning && event.toolName === "write") {
-      const rawPath = typeof (event.input as Record<string, unknown>).path === "string" ? (event.input as Record<string, unknown>).path as string : "";
+    if (indexRunning && inspectTargets.length === 1 && inspectTargets[0]!.tool === "write") {
+      const rawPath = typeof inspectTargets[0]!.input.path === "string" ? inspectTargets[0]!.input.path : "";
       if (rawPath) {
         const resolved = rawPath.startsWith("~") ? pathResolve(rawPath.replace(/^~/, homedir())) : pathResolve(rawPath);
         if (indexWritePaths.includes(resolved)) {
@@ -2342,17 +2469,32 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const rulesOptions = { cwd: ctx.cwd, config: config.rules, judge, timeoutMs: effectiveTimeoutMs, signal: ctx.signal };
     // A bash command that writes literal content to a file is judged as a `write` of that content, before it runs, so a
     // heredoc gets the checks a `write` gets.
-    const shell = event.toolName === "bash" && typeof (event.input as Record<string, unknown>).command === "string"
-      ? shellWrites((event.input as Record<string, unknown>).command as string, { home: homedir() })
-      : undefined;
+    const shellScans = new Map<string, ReturnType<typeof shellWrites>>();
+    const allShellWrites: ShellWrite[] = [];
+    const rawShellSkips: ShellSkip[] = [];
+    for (const sub of inspectTargets) {
+      if (sub.tool !== "bash" || typeof sub.input.command !== "string") continue;
+      const scan = shellWrites(sub.input.command, { home: homedir() });
+      shellScans.set(sub.id, scan);
+      for (const w of scan.writes) {
+        const resolvedPath = sub.cwd !== ctx.cwd && !w.path.startsWith("/") && !w.path.startsWith("~")
+          ? pathResolve(sub.cwd, w.path)
+          : w.path;
+        allShellWrites.push(resolvedPath === w.path ? w : { ...w, path: resolvedPath });
+      }
+      rawShellSkips.push(...scan.skips);
+    }
     // Each file is one rules request, so a script that writes many files would start as many requests at once.
-    const shellFiles = mergeWrites(shell?.writes ?? []);
+    const shellFiles = mergeWrites(allShellWrites);
+    const fileWriteTargets = inspectTargets.filter(sub => sub.tool === "write" || sub.tool === "edit");
     const perEditRules = config.rules.cadence === "edit";
     // Turn rules: under `cadence: "edit"`, files judged here are marked in `turnJudged`; under `cadence: "turn"`,
     // they are deferred to the single end-of-run net-diff check and recorded in `turnDeferredPaths`.
     if (config.rules.enabled) {
-      const inputPath = typeof (event.input as Record<string, unknown>).path === "string" ? (event.input as Record<string, unknown>).path as string : "";
-      const seen = event.toolName === "write" || event.toolName === "edit" ? [inputPath] : shellFiles.slice(0, SHELL_RULES_CHECKS).map(write => write.path);
+      const seen = [
+        ...fileWriteTargets.map(sub => (typeof sub.input.path === "string" ? sub.input.path : "")),
+        ...shellFiles.slice(0, SHELL_RULES_CHECKS).map(write => write.path),
+      ];
       for (const path of seen) {
         const rel = projectPath(path, ctx.cwd);
         if (!rel) continue;
@@ -2361,22 +2503,33 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       }
     }
     const shellSkips: ShellSkip[] = perEditRules
-      ? [...(shell?.skips ?? []), ...shellFiles.slice(SHELL_RULES_CHECKS).map(write => ({ path: write.path, reason: `only the first ${SHELL_RULES_CHECKS} files a command writes are judged` }))]
+      ? [...rawShellSkips, ...shellFiles.slice(SHELL_RULES_CHECKS).map(write => ({ path: write.path, reason: `only the first ${SHELL_RULES_CHECKS} files a command writes are judged` }))]
       : [];
     // The quiet window silences the rules judge for the session that armed it; the action guard and its floor are untouched.
     const quietNow = quiet.active(sessionIdFor(ctx));
     const rulesLive = config.rules.enabled && perEditRules && !quietNow;
     const rulesSystem0Live = config.rules.enabled && !perEditRules && config.rules.system0 && !quietNow;
     const system0Options = { cwd: ctx.cwd, config: config.rules, judge: undefined, timeoutMs: effectiveTimeoutMs, signal: ctx.signal };
-    const rulesChecks: Array<{ check: Promise<RulesVerdict>; shellWrite?: ShellWrite; findingsOnly?: boolean }> = rulesLive
-      ? (event.toolName === "write" || event.toolName === "edit"
-        ? [{ check: rulesGuard.inspect(call, siblings, rulesOptions) }]
-        : shellFiles.slice(0, SHELL_RULES_CHECKS).map((shellWrite, index) => ({ shellWrite, check: rulesGuard.inspect({ id: `${event.toolCallId}#write${index}`, tool: "write", input: { path: shellWrite.path, content: shellWrite.content } }, siblings, rulesOptions) })))
-      : rulesSystem0Live
-        ? (event.toolName === "write" || event.toolName === "edit"
-          ? [{ check: rulesGuard.inspect(call, [], system0Options), findingsOnly: true }]
-          : shellFiles.slice(0, SHELL_RULES_CHECKS).map((shellWrite, index) => ({ shellWrite, check: rulesGuard.inspect({ id: `${event.toolCallId}#write${index}`, tool: "write", input: { path: shellWrite.path, content: shellWrite.content } }, [], system0Options), findingsOnly: true })))
-        : [];
+    const rulesChecks: Array<{ check: Promise<RulesVerdict>; shellWrite?: ShellWrite; findingsOnly?: boolean }> = [];
+    if (rulesLive || rulesSystem0Live) {
+      const opts = rulesLive ? rulesOptions : system0Options;
+      const findingsOnly = !rulesLive;
+      const fileChecks = rulesLive ? fileWriteTargets.slice(0, SHELL_RULES_CHECKS) : fileWriteTargets;
+      for (const sub of fileChecks) {
+        const subSiblings = rulesLive && sub.tool === event.toolName ? siblings : [];
+        rulesChecks.push({
+          check: rulesGuard.inspect({ id: sub.id, tool: sub.tool, input: sub.input }, subSiblings, opts),
+          ...(findingsOnly ? { findingsOnly: true } : {}),
+        });
+      }
+      for (const [index, shellWrite] of shellFiles.slice(0, SHELL_RULES_CHECKS).entries()) {
+        rulesChecks.push({
+          shellWrite,
+          check: rulesGuard.inspect({ id: `${event.toolCallId}#write${index}`, tool: "write", input: { path: shellWrite.path, content: shellWrite.content } }, rulesLive ? siblings : [], opts),
+          ...(findingsOnly ? { findingsOnly: true } : {}),
+        });
+      }
+    }
     for (const { check } of rulesChecks) check.catch(() => undefined);
     const taintCanDeclassify = taintCheck?.decision === "hold"
       && taintCheck.id === "taint-lethal-trifecta"
@@ -2386,21 +2539,55 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       && judge !== undefined;
     // Deterministic taint holds skip spending an Action Jev call unless Jev semantic declassification is eligible.
     const actionJudge = taintCheck?.decision === "hold" && !taintCanDeclassify ? undefined : judge;
-    const actionConfig = taintCanDeclassify
-      ? {
-          ...config.action,
-          timeoutMs: effectiveTimeoutMs,
-          tools: config.action.tools.includes(event.toolName) ? config.action.tools : [...config.action.tools, event.toolName],
-          ask: { enabled: false },
-        }
-      : effectiveTimeoutMs !== config.action.timeoutMs
-        ? { ...config.action, timeoutMs: effectiveTimeoutMs }
-        : config.action;
-    const verdict = await actionGuard.inspect(
-      call,
-      { task, context: recentTaskContext(ctx), siblings, plan: assistantPlan(ctx, isVisibleAction(event.toolName, event.input as Record<string, unknown>)), spine: taskSpine(ctx.sessionManager.getBranch()), asked: askedBeforeReply(ctx) },
-      { config: actionConfig, cwd: ctx.cwd, judge: actionJudge, signal: ctx.signal, slop: { ...config.slop, enabled: config.slop.enabled && !quietNow }, security: config.security, largeOutput: config.context.largeOutput, rules: config.rules, previousActions: regretCandidates.length ? regretCandidates : undefined, scratch: sessionScratch, scratchPaths: sessionScratchPaths, movedIn: sessionMovedIn.size ? [...sessionMovedIn] : undefined, hostPaths: sessionHostPaths },
-    );
+    const taskCtx = recentTaskContext(ctx);
+    const planText = assistantPlan(ctx, isVisibleAction(event.toolName, rawInput));
+    const spine = taskSpine(ctx.sessionManager.getBranch());
+    const askedText = askedBeforeReply(ctx);
+    const subVerdicts: Verdict[] = [];
+    for (let i = 0; i < inspectTargets.length; i++) {
+      const sub = inspectTargets[i]!;
+      const disableAsk = taintCanDeclassify && (
+        inspectTargets.length === 1
+        || classifyTaintSink({
+          tool: sub.tool,
+          input: sub.input,
+          cwd: sub.cwd,
+          allowHosts: config.taint.allowHosts,
+          ephemeralRoots: config.action.ephemeralRoots,
+          hostPaths: sessionHostPaths,
+        }) !== undefined
+      );
+      const subConfig = adaptActionConfig(config.action, event.toolName, sub.tool, effectiveTimeoutMs, taintActive, disableAsk);
+      const subVerdict = await actionGuard.inspect(
+        { id: sub.id, tool: sub.tool, input: sub.input },
+        {
+          task,
+          context: taskCtx,
+          siblings: i === 0 && sub.tool === event.toolName ? siblings : undefined,
+          plan: planText,
+          spine,
+          asked: askedText,
+        },
+        {
+          config: subConfig,
+          cwd: sub.cwd,
+          judge: actionJudge,
+          signal: ctx.signal,
+          slop: { ...config.slop, enabled: config.slop.enabled && !quietNow },
+          security: config.security,
+          largeOutput: config.context.largeOutput,
+          rules: config.rules,
+          previousActions: i === 0 && regretCandidates.length ? regretCandidates : undefined,
+          scratch: sessionScratch,
+          scratchPaths: sessionScratchPaths,
+          movedIn: sessionMovedIn.size ? [...sessionMovedIn] : undefined,
+          hostPaths: sessionHostPaths,
+        },
+      );
+      subVerdicts.push(subVerdict);
+      if (subVerdict.level === "deny") break;
+    }
+    const verdict = mergeSubcallVerdicts(subVerdicts, event.toolName);
     if (verdict.source === "skipped" && !taintActive) return;
     if (taintCheck && taintActive) {
       if (taintCheck.decision === "hold") {
@@ -2452,8 +2639,22 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     // The hit is deterministic — it fires regardless of Jev. But to avoid spending a judge request on a call whose
     // outcome is already decided by the armed hit, the armed check runs before the action guard when armed rules
     // exist, and if it produces a deny/confirm/hold verdict, the judge is skipped entirely (fix 11).
-    const cmd = commandOf(event.toolName, event.input as Record<string, unknown>)?.command;
-    const armedHits = cmd && config.action.armingRules.length > 0 ? arming.checkArmed(cmd) : [];
+    const armedHits = config.action.armingRules.length > 0
+      ? (() => {
+          const seenArmed = new Set<string>();
+          const hits: ReturnType<typeof arming.checkArmed> = [];
+          for (const sub of inspectTargets) {
+            const subCmd = commandOf(sub.tool, sub.input)?.command;
+            if (!subCmd) continue;
+            for (const hit of arming.checkArmed(subCmd)) {
+              if (seenArmed.has(hit.id)) continue;
+              seenArmed.add(hit.id);
+              hits.push(hit);
+            }
+          }
+          return hits;
+        })()
+      : [];
     // Fix 3: exemptRules can silence an armed rule by raw id (the injected id is `armed:<id>`, but the user wrote <id>).
     const visibleArmedHits = armedHits.filter(hit => !config.action.exemptRules.includes(hit.id));
     if (visibleArmedHits.length > 0) {
@@ -2491,7 +2692,11 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     // naming `warden-config-write` is how the operator silences it, as for any other built-in rule.
     const configTargets = config.action.exemptRules.includes(CONFIG_HOLD_ID)
       ? []
-      : configWriteTargets(event.toolName, event.input as Record<string, unknown>, ctx.cwd, dirs, shell);
+      : [...new Set(inspectTargets.flatMap(sub => (
+          sub.cwd !== ctx.cwd && sub.tool === "bash" && typeof sub.input.command === "string"
+            ? configWriteTargets("bash", { command: `cd ${JSON.stringify(sub.cwd)} && ${sub.input.command}` }, ctx.cwd, dirs)
+            : configWriteTargets(sub.tool, sub.input, ctx.cwd, dirs, shellScans.get(sub.id))
+        )))];
     // Name it the way the user sees it: inside this project, otherwise its absolute path.
     const configNames = configTargets.map(path => {
       const inside = pathRelative(ctx.cwd, path);
@@ -2522,7 +2727,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     /** Sensitive-path notes ride with the combined steer for this call; their trace waits for the delivery result. */
     const pathNoteTraces: Array<(delivered: boolean) => void> = [];
     if (verdict.judgment?.securityRisk !== undefined && verdict.judgment.securityRisk >= config.security.threshold) {
-      if (steer(ctx, config, "security", "pi-warden: the proposed write may introduce a security weakness. Check for embedded credentials, disabled TLS, unsafe command/SQL interpolation, broad permissions, or bypassed verification; use a safe implementation instead.")) watchSteer(ctx, config, ["security-write"], verdict.summary.path ? { path: verdict.summary.path } : {});
+      // Trace/status-only notice (steer() does not deliver to the model), so do not watch as an agent-visible steer.
+      steer(ctx, config, "security", "pi-warden: the proposed write may introduce a security weakness. Check for embedded credentials, disabled TLS, unsafe command/SQL interpolation, broad permissions, or bypassed verification; use a safe implementation instead.");
     }
     if (verdict.judgment) stats.judged++;
     if (verdict.source === "error") noteError(ctx, verdict.error ?? "TypeSafe request failed.", verdict.errorCode);
@@ -2605,7 +2811,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     if (verdict.slopSymptoms?.length && verdict.slopReasons) {
       stats.slop++;
       const symptoms = verdict.slopSymptoms;
-      const where = verdict.summary.path ?? (shell?.writes.length ? shell.writes.map(write => write.path).join(", ") : event.toolName);
+      const where = verdict.summary.path ?? (allShellWrites.length ? allShellWrites.map(write => write.path).join(", ") : event.toolName);
       if (config.notices) liveUi(ctx)?.notify(`warden · slop · ${where}: ${verdict.slopReasons.join("; ")}`, "warning");
       contentNotes.push(proceeds => {
         if (!proceeds) return undefined;
@@ -2652,16 +2858,22 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       const paths = shellSkips.flatMap(skip => (skip.path ? [skip.path] : []));
       record(ctx, config, "rules", renderTemplate(config.widget.rules, { guard: "rules", tool: "bash", path: paths.length ? paths.join(", ") : "file change", status: "skipped" }), shellSkips.map(skip => `shell write not judged${skip.path ? ` (${skip.path})` : ""}: ${skip.reason}`));
     }
-    if (config.rules.enabled && (event.toolName === "write" || event.toolName === "edit")) {
-      const hits = rulesGuard.notesFor(verdict.summary.location === "inside_project" ? verdict.summary.path : undefined, config.rules.sensitivePaths);
-      if (hits.length && verdict.summary.path) {
+    if (config.rules.enabled && fileWriteTargets.length > 0) {
+      const checkedPaths = new Set<string>();
+      for (const sub of fileWriteTargets) {
+        const subRawPath = typeof sub.input.path === "string" ? sub.input.path : "";
+        const rel = subRawPath ? projectPath(subRawPath, ctx.cwd) : undefined;
+        if (!rel || checkedPaths.has(rel)) continue;
+        checkedPaths.add(rel);
+        const hits = rulesGuard.notesFor(rel, config.rules.sensitivePaths);
+        if (!hits.length) continue;
         stats.pathNotes++;
-        const told = pathNoteSteer(verdict.summary.path, hits);
+        const told = pathNoteSteer(rel, hits);
         // A repeat of the same notice is held back once per session, so the trace waits for the combined notice's
         // result instead of claiming it was recorded twice.
         pathNoteTraces.push((delivered: boolean) => {
-          record(ctx, config, "rules", renderTemplate(config.widget.rules, { tool: event.toolName, path: verdict.summary.path, violations: `sensitive path ${hits.map(hit => hit.glob).join(", ")}`, status: "note" }), [`${event.toolName} ${verdict.summary.path} matches ${hits.map(hit => hit.glob).join(", ")} in rules.sensitivePaths`, delivered ? `notice recorded: ${told}` : `notice recorded once already (a repeat): ${told}`]);
-          if (delivered && config.notices) liveUi(ctx)?.notify(`warden · sensitive path · ${verdict.summary.path} (${hits.map(hit => hit.glob).join(", ")}); the agent was given the note`, "warning");
+          record(ctx, config, "rules", renderTemplate(config.widget.rules, { tool: event.toolName, path: rel, violations: `sensitive path ${hits.map(hit => hit.glob).join(", ")}`, status: "note" }), [`${event.toolName} ${rel} matches ${hits.map(hit => hit.glob).join(", ")} in rules.sensitivePaths`, delivered ? `notice recorded: ${told}` : `notice recorded once already (a repeat): ${told}`]);
+          if (delivered && config.notices) liveUi(ctx)?.notify(`warden · sensitive path · ${rel} (${hits.map(hit => hit.glob).join(", ")}); the agent was given the note`, "warning");
         });
         noteGuards.add("rules");
         noteKinds.push("sensitive-path");
@@ -2688,7 +2900,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       const allNotes = [...notes, ...inlineNotes];
       if (allNotes.length) {
         const delivered = steer(ctx, config, [...noteGuards], allNotes.join("\n\n"), { kind: "action-notes", line: actionFmt.line });
-        const notePath = verdict.summary.path ?? shell?.writes[0]?.path;
+        const notePath = verdict.summary.path ?? allShellWrites[0]?.path;
         if (proceeds && delivered && inlineNotes.length > 0 && config.rules.inlineFeedback && trialArm !== "silent") {
           pendingInlineNotes.set(event.toolCallId, {
             text: redact(inlineNotes.join("\n\n")),
@@ -2813,8 +3025,10 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const scratch = scratchPending.get(event.toolCallId);
     if (scratch) {
       scratchPending.delete(event.toolCallId);
-      for (const path of scratch.moved) sessionMovedIn.add(path);
-      for (const [path, identity] of createdScratch(event.toolName, event.input as Record<string, unknown>, text, scratch.started, scratch.candidates)) sessionScratch.set(path, identity);
+      for (const entry of scratch.entries) {
+        for (const path of entry.moved) sessionMovedIn.add(path);
+        for (const [path, identity] of createdScratch(entry.tool, entry.input, text, scratch.started, entry.candidates)) sessionScratch.set(path, identity);
+      }
     }
     pruneScratch(sessionScratch);
     // Repeat detection uses the original result, so its request goes out together with the output check.
@@ -2834,7 +3048,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
           record(ctx, config, "conscience", `tool_succeeded: ${event.toolName}`, ["trigger: tool_result", `capability: ${pendingCapability.id}`]);
         }
         pendingCapability = null;
-      } else if (pendingCapability.kind === "skill" && event.toolName === "read") {
+      } else if (pendingCapability.kind === "skill" && isFileReadTool(event.toolName)) {
         triggerConsumed = true;
         if (failed) needsReassessment = true;
         record(ctx, config, "conscience", `read_observed: ${pendingCapability.id}`, ["trigger: tool_result", `failed: ${failed}`]);
@@ -2847,9 +3061,9 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const stuckCheck = (() => {
       if (!config.stuck.enabled) return undefined;
       let fileHash: string | undefined;
-      if (!failed && (event.toolName === "edit" || event.toolName === "write")) {
-        const rawPath = typeof (event.input as Record<string, unknown>).path === "string" ? (event.input as Record<string, unknown>).path as string : "";
-        if (rawPath.trim()) fileHash = hashFileForRevert(pathResolve(ctx.cwd, rawPath));
+      if (!failed && isFileWriteTool(event.toolName)) {
+        const rawPath = inputPathOf(event.input as Record<string, unknown>);
+        if (rawPath) fileHash = hashFileForRevert(pathResolve(ctx.cwd, rawPath));
       }
       attempts.push(makeAttempt(event.toolName, event.input, event.content, failed, { cwd: ctx.cwd, ...(fileHash ? { fileHash } : {}), ...(prevFileHash ? { prevFileHash } : {}) }));
       if (config.stuck.nudge && config.stuck.repeatSteer) quickRepeat = attempts.quickRepeat();
@@ -2869,7 +3083,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const blockVerdicts: OutputVerdict[] = [];
     const localFastGate = Boolean(localModelFor(config)?.ready);
     const trustedLocalSource = localFastGate
-      ? isTrustedLocalOutputSource(event.toolName, event.input as Record<string, unknown>, ctx.cwd, config.taint.allowHosts)
+      ? isTrustedLocalOutputSource(event.toolName, event.input as Record<string, unknown>, ctx.cwd, config.taint.allowHosts, config.action.ephemeralRoots)
       : false;
     const outputTimeoutMs = judgeTimeoutMs(config);
     let output: OutputVerdict;
@@ -2895,13 +3109,18 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     if (ctx.signal?.aborted) return;
     if (output.error) noteError(ctx, output.error, output.errorCode);
     if (config.taint.enabled) {
+      // Output masking replaces detected credentials before returning content to the model; only unmasked output
+      // secrets (or direct secret-source reads like .env / ~/.ssh/*) should arm session secret taint.
+      const outputMasked = maskOutput
+        && (!output.secret || partitionSecrets(findSecrets(text), text, config.security.shareLinkParams).real.length === 0);
       const observation = taintMonitor.observeResult({
         tool: event.toolName,
         input: event.input as Record<string, unknown>,
         cwd: ctx.cwd,
         failed,
-        outputText: rawTexts.join("\n"),
+        outputText: text,
         outputSecret: output.secret,
+        outputMasked,
         outputSuspicious: output.suspicious,
         allowHosts: config.taint.allowHosts,
       });
@@ -3144,8 +3363,9 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       const applied = appendInline(current, wasteNudge.text);
       if (!applied.attached) return current;
       // Redaction runs before the cut: a 200-character slice can leave half a credential the redactor no longer knows.
-      const triggerCommand = event.toolName === "bash" && typeof (event.input as { command?: unknown }).command === "string"
-        ? ` ${redact((event.input as { command: string }).command).replace(/\s+/g, " ").slice(0, 200)}`
+      const triggerCmd = commandOf(event.toolName, event.input as Record<string, unknown>)?.command;
+      const triggerCommand = triggerCmd
+        ? ` ${redact(triggerCmd).replace(/\s+/g, " ").slice(0, 200)}`
         : "";
       record(ctx, config, "waste", `warden · waste · ${wasteNudge.detector} · ${wasteNudge.subject} · agent told`, [
         `trigger: ${event.toolName}${triggerCommand}`,
@@ -3173,8 +3393,16 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     }
     if (config.done.enabled && config.done.uiProof && !failed) {
       const input = event.input as Record<string, unknown>;
-      const written = event.toolName === "write" || event.toolName === "edit" ? (typeof input.path === "string" ? [input.path] : [])
-        : event.toolName === "bash" && typeof input.command === "string" ? shellWrites(input.command, { home: homedir() }).writes.map(write => write.path) : [];
+      const written: string[] = [];
+      for (const sub of guardedSubcallsOf(event.toolName, input, ctx.cwd, event.toolCallId)) {
+        if ((sub.tool === "write" || sub.tool === "edit") && typeof sub.input.path === "string" && sub.input.path) {
+          written.push(sub.input.path);
+        } else if (sub.tool === "bash" && typeof sub.input.command === "string") {
+          for (const write of shellWrites(sub.input.command, { home: homedir() }).writes) {
+            written.push(sub.cwd !== ctx.cwd && !write.path.startsWith("/") && !write.path.startsWith("~") ? pathResolve(sub.cwd, write.path) : write.path);
+          }
+        }
+      }
       recordUi(evidence, written.map(path => projectPath(path, ctx.cwd) ?? path), isVisualCheck(event.toolName, input, failed, config.done.visualTools, event.content), config.done.uiFiles);
     }
     // The cause-check reads what the run actually checked: each call's redacted command or path and a short output sample.
@@ -3480,7 +3708,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
           reminderSent = true;
           nudgesThisPrompt++;
           const msg = `Reminder: ${recommendationText(result.selected, redactedPrompt, "consider")}`;
-          if (steer(ctx, config, "conscience", msg)) watchSteer(ctx, config, ["conscience"], { capability: { kind: result.selected.kind === "skill" ? "skill" : "tool", id: result.selected.id } });
+          // Trace/status-only notice (steer() does not deliver to the model), so do not watch as an agent-visible steer.
+          steer(ctx, config, "conscience", msg);
         }
         // The reminder re-check writes no entry of its own, so its failure needs no detail line; the owner still hears it.
         else if (result.skipReason === "error" && result.errorCategory) noteConscienceFailure(result.errorCategory);

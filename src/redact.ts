@@ -44,7 +44,8 @@ export function redact(text: string): string {
 /** Token shapes that are a credential by construction. */
 const TOKEN_SHAPES: RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\bsk-[A-Za-z0-9_-]{16,}/g,
+  // Exclude owner/repo slug segments (`sk-owner/repo`, `owner/sk-repo`) while keeping standalone keys and URL query values.
+  /(?<![A-Za-z0-9._/-])\bsk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-]|\/[A-Za-z0-9._-])/g,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
@@ -52,24 +53,30 @@ const TOKEN_SHAPES: RegExp[] = [
   /\bAIza[0-9A-Za-z_-]{30,}/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
 ];
-/** `api_key=value`, `PASSWORD: value`: a credential-key name assigned a value. */
-const CREDENTIAL_ASSIGNMENT = new RegExp(`(?:${CREDENTIAL_KEYS})[a-z0-9_-]*\\s*[=:]\\s*["']?((?:[^\\s"'&;,)]|${VALUE_AMPERSAND})+)`, "gi");
+/** Single `=` or `:` assignment operator, excluding comparisons (`==`, `!=`, `<=`, `>=`), arrows (`=>`), and `::`. */
+const ASSIGN_OP = String.raw`(?:(?<![!<>=])=(?![=>])|(?<!:):(?![:=]))`;
+/** Backslash allowed inside a value except before JSON-escaped line breaks, tabs, or quotes (`\n`, `\r`, `\t`, `\"`, `\'`). */
+const VALUE_ESCAPE = String.raw`\\(?![nrt"'])`;
+/** `api_key=value`, `PASSWORD: value`: a credential-key name assigned a value on the same line. */
+const CREDENTIAL_ASSIGNMENT = new RegExp(`(?:${CREDENTIAL_KEYS})[a-z0-9_-]*[ \\t]*${ASSIGN_OP}[ \\t]*["']?((?:[^\\s"'&;,\\\\)]|${VALUE_AMPERSAND}|${VALUE_ESCAPE})+)`, "gi");
+const HEADER_VALUE = String.raw`((?:[^\s"'\\]|${VALUE_ESCAPE})+)`;
 /** Assignments and headers whose value must still look like a secret. */
 const ASSIGNMENTS: RegExp[] = [
   CREDENTIAL_ASSIGNMENT,
-  /authorization\s*[:=]\s*(?:basic|bearer|token)?\s*([^\s"']+)/gi,
-  /\bbearer\s+([^\s"']+)/gi,
+  new RegExp(`authorization[ \\t]*${ASSIGN_OP}[ \\t]*(?:(?:basic|bearer|token)[ \\t]+)?${HEADER_VALUE}`, "gi"),
+  new RegExp(`\\bbearer[ \\t]+${HEADER_VALUE}`, "gi"),
   /[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:([^\s/@]+)@/gi,
 ];
 /**
  * Code that follows `key =` or `key: value` in a source file, not a credential value: a call or an index on a
- * code-style name (`readKeySync(configPath`, `tokens.map((t`, `opts?.filter(x`, `arr[0]`), a non-null assertion
- * (`match[1]!.split(`), an arrow body (`x => y`), a template literal (`` `x${y}` ``, `` tag`/\s+/` ``), or a type name
- * with type arguments (`Record<string`, `Map<string, Token>`).
+ * code-style name (`readKeySync(configPath`, `tokens.map((t`, `opts?.filter(x`, `arr[0]`), an unclosed Python/JS
+ * slice truncated at `,` (`X_train[:`), a non-null assertion (`match[1]!.split(`), an arrow body (`x => y`), a
+ * template literal (`` `x${y}` ``, `` tag`/\s+/` ``), or a type name with type arguments (`Record<string`,
+ * `Map<string, Token>`).
  *
- * The name of a call or an index must read as code: camelCase, PascalCase, or a dotted path. A value such as
- * `Pa9ss(9xyz` or `abc[123]DEF` stays a credential, because a bracket or a parenthesis between otherwise opaque
- * characters is a key, not an expression; `tests/credential-shapes.test.ts` carries both in their assignment form.
+ * The name of a call or an index must read as code: camelCase, PascalCase, dotted path, or a lowercase/snake_case
+ * call with code-shaped arguments. Values like `Pa9ss(9xyz`, `Tr0ub(4dor)&3xK9`, and `abc[123]DEFghi789` stay
+ * credentials; `tests/credential-shapes.test.ts` carries them in assignment form.
  *
  * Every pattern here is linear. A repeated group must not overlap the character class that starts the next
  * iteration: an earlier version wrote the name alternatives as `[a-z]+(?:[A-Z][\w$]*)+`, whose `[\w$]*` could eat the
@@ -79,10 +86,49 @@ const ASSIGNMENTS: RegExp[] = [
 const CODE_VALUE: RegExp[] = [
   /^(?:[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+|[a-z]+(?:[A-Z][a-z0-9_$]*)+|[A-Z][a-z]+(?:[A-Z][a-z0-9_$]*)*)\s*[(\[]/,
   /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\s*\[[^\]\n]*\]\s*(?:[.!(\[]|$)/,
+  /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*\s*\[(?:[+-]?\d*|[A-Za-z_]\w*)?:(?:[+-]?\d*|[A-Za-z_]\w*)?(?::(?:[+-]?\d*|[A-Za-z_]\w*)?)?$/,
   /=>/,
   /`|\$\{/,
   /^[A-Z][\w$]*\s*</,
 ];
+const LOWER_OR_SNAKE_CALLEE = /^(?:[a-z]{2,}|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/;
+const PLAIN_NUMBER = /^[+-]?\d+(?:[,_]\d+)*(?:\.\d+)?$/;
+
+function isCodeIdentifier(value: string): boolean {
+  if (!value) return false;
+  if (/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(value)) return true;
+  if (/^[A-Z][A-Z0-9_]*$/.test(value)) return true;
+  if (/^[a-z]+(?:[_-][a-z]+)+$/.test(value)) return true;
+  if (/^[a-z_][a-z0-9_]*$/.test(value)) return !/\d{3,}/.test(value) && (value.match(/\d/g)?.length ?? 0) <= 2;
+  if (/^[A-Z][a-z]+(?:[A-Z][a-z0-9]*)*$/.test(value) || /^[a-z]+(?:[A-Z][a-z0-9]*)+$/.test(value)) {
+    return (value.match(/\d/g)?.length ?? 0) <= 1;
+  }
+  return false;
+}
+
+function isCodeExpression(value: string, depth = 0): boolean {
+  if (CODE_VALUE.some(pattern => pattern.test(value))) return true;
+  if (depth >= 2) return false;
+  const open = value.indexOf("(");
+  if (open <= 0) return false;
+  const callee = value.slice(0, open).trimEnd();
+  if (!LOWER_OR_SNAKE_CALLEE.test(callee)) return false;
+  let rest = value.slice(open + 1);
+  const close = rest.indexOf(")");
+  if (close !== -1) {
+    const after = rest.slice(close + 1).trim();
+    if (after && !/^[.!(\[)]/.test(after)) return false;
+    rest = rest.slice(0, close);
+  }
+  const arg = rest.trim();
+  if (!arg || PLAIN_NUMBER.test(arg) || isCodeIdentifier(arg)) return true;
+  const eq = arg.indexOf("=");
+  if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(arg.slice(0, eq).trim())) {
+    const rhs = arg.slice(eq + 1).trim();
+    if (PLAIN_NUMBER.test(rhs) || isCodeIdentifier(rhs) || isCodeExpression(rhs, depth + 1)) return true;
+  }
+  return isCodeExpression(arg, depth + 1);
+}
 
 /** Words that sit after `secret:` in code and docs. */
 const NOT_VALUES = new Set(["boolean", "string", "number", "object", "any", "unknown", "null", "undefined", "true", "false", "none", "nil", "void", "never", "required", "optional", "redacted", "hidden", "masked", "omitted", "unset", "missing", "empty", "changeme", "example", "placeholder", "password", "secret", "token", "value", "text", "str", "int", "bytes", "yes", "no", "on", "off", "auto", "default", "bearer", "basic", "env", "process", "os", "environ", "config", "settings", "input", "output", "prompt"]);
@@ -97,6 +143,14 @@ const NOT_VALUES = new Set(["boolean", "string", "number", "object", "any", "unk
 export function looksLikeSecretValue(value: string): boolean {
   const raw = value.trim();
   if (/^<[^<>]*>$/.test(raw)) return false; // an angle-bracket placeholder: <redacted>, <...>, <sk-live-token>
+  if (/\\[nrt]/.test(raw)) return false; // JSON-escaped line breaks or tabs belong to serialized prose, not credentials
+  // Check code expressions before stripping brackets/parens so balanced indexes (`prompt_ids[1:]`) keep their closing `]`.
+  const codeCandidate = raw.replace(/^[`"']+|[`"']+$|[.,;]+$/g, "");
+  if (isCodeExpression(codeCandidate)) return false;
+  if (codeCandidate.startsWith("[") && !codeCandidate.includes("]")) {
+    const firstElement = codeCandidate.slice(1).trim();
+    if (isCodeIdentifier(firstElement) || isCodeExpression(firstElement)) return false;
+  }
   const text = raw.replace(/^[`"'([{<]+|[`"')\]}>.,;]+$/g, "");
   if (text.length < 8 || text.length > 512) return false;
   const lower = text.toLowerCase();
@@ -105,7 +159,7 @@ export function looksLikeSecretValue(value: string): boolean {
   if (/^\d+(?:[,_]\d+)*$/.test(text)) return false; // a plain number, separators allowed: 19415506, 797330_123, 19,415,506
   // Metric key=number pairs (`total=20260.8M`, `count=1500k`, `p95=12.4ms`) after labels such as `tokenTurns:` are telemetry, not secrets.
   if (/^(?:[a-zA-Z_][\w.-]*=)?[+-]?\d+(?:[,_]\d+)*(?:\.\d+)?(?:%|k|m|g|t|b|kb|mb|gb|tb|kib|mib|gib|tib|ms|us|ns|s|h|d|x|bps|rps|ops|hz)?$/i.test(text)) return false;
-  if (CODE_VALUE.some(pattern => pattern.test(text))) return false; // a call, an index, an arrow body, or a template substitution: see CODE_VALUE
+  if (isCodeExpression(text)) return false; // a call, an index, an arrow body, or a template substitution
   if (/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(text)) return false; // a property access: output.secretIds, opts?.value
   if (/^[A-Z][A-Z0-9_]{6,}$/.test(text)) return false; // an environment variable name
   if (/^[A-Z][a-z]+(?:[A-Z][a-z0-9]*)*$/.test(text) && !/\d{3,}/.test(text)) return false; // a class or type name in code
