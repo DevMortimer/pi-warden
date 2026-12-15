@@ -14,6 +14,7 @@ import {
   formatLocusCitation,
   getMetaForAnswers,
   isEpistemicAbstention,
+  isStandaloneRulesRequest,
   connectWardenS1,
   mergeAnswerMeta,
   wardenS1NoteLines,
@@ -826,4 +827,208 @@ test("connectWardenS1 transparently re-resolves and retries once on ECONNREFUSED
   assert.equal(fetchAttempts, 1);
   assert.equal(ensureCalls, 3);
   assert.equal((await connection.resolveEndpoint())?.url, ep3.url);
+});
+
+test("WardenS1SessionTracker gates prewarms when inactive, aborts superseded in-flight prewarms, and skips redundant prewarms after evaluate", async () => {
+  // 1. Inactive / disabled sessions fire 0 prewarm requests and never resolve the daemon endpoint.
+  let disabledResolveCalls = 0;
+  let disabledFetchCalls = 0;
+  const disabledTracker = new WardenS1SessionTracker({
+    sessionId: "sess-off",
+    prewarmEnabled: false,
+    resolveEndpoint: async () => {
+      disabledResolveCalls += 1;
+      return TEST_ENDPOINT;
+    },
+    fetchImpl: async () => {
+      disabledFetchCalls += 1;
+      return jsonResponse({ ok: true });
+    },
+  });
+  disabledTracker.appendTurn({ turnIndex: 1, role: "user", text: "Hello" });
+  disabledTracker.schedulePrewarm();
+  const skippedNow = await disabledTracker.prewarmNow();
+  assert.equal(skippedNow.ok, true);
+  assert.equal(skippedNow.skipped, true);
+  assert.equal(disabledResolveCalls, 0);
+  assert.equal(disabledFetchCalls, 0);
+
+  let dynamicActive = false;
+  const dynamicTracker = new WardenS1SessionTracker({
+    sessionId: "sess-dyn",
+    prewarmEnabled: () => dynamicActive,
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: async () => {
+      disabledFetchCalls += 1;
+      return jsonResponse({ ok: true });
+    },
+  });
+  dynamicTracker.appendTurn({ turnIndex: 1, role: "tool", tool: "read", text: "ignored while off" });
+  dynamicTracker.schedulePrewarm();
+  assert.equal((await dynamicTracker.prewarmNow()).skipped, true);
+  assert.equal(disabledFetchCalls, 0);
+
+  // 2. Signal-aware fetch: newer turn aborts superseded in-flight background prewarm cleanly without setting lastPrewarmError.
+  let firstStarted!: () => void;
+  const firstStartedP = new Promise<void>((r) => { firstStarted = r; });
+  const seenPrewarms: Array<{ aborted: boolean; chunks: number }> = [];
+  const signalFetch: FetchLike = (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { chunks?: unknown[] };
+    const rec = { aborted: false, chunks: body.chunks?.length ?? 0 };
+    seenPrewarms.push(rec);
+    if (seenPrewarms.length === 1) {
+      firstStarted();
+      return new Promise<Response>((resolveResp, rejectResp) => {
+        const sig = init?.signal;
+        const onAbort = () => {
+          rec.aborted = true;
+          rejectResp(new DOMException("Aborted", "AbortError"));
+        };
+        if (sig?.aborted) { onAbort(); return; }
+        sig?.addEventListener("abort", onAbort, { once: true });
+        setTimeout(() => resolveResp(jsonResponse({ ok: true })), 2000);
+      });
+    }
+    return Promise.resolve(jsonResponse({ ok: true, s1: { cache_mode: "delta" } }));
+  };
+
+  const supersedeTracker = new WardenS1SessionTracker({
+    sessionId: "sess-sup",
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: signalFetch,
+  });
+  supersedeTracker.appendTurn({ turnIndex: 1, role: "user", text: "Turn 1" });
+  supersedeTracker.schedulePrewarm();
+  await firstStartedP;
+  supersedeTracker.appendTurn({ turnIndex: 2, role: "tool", tool: "bash", text: "Turn 2" });
+  supersedeTracker.schedulePrewarm();
+  const landed = await supersedeTracker.prewarmNow();
+  assert.equal(landed.ok, true);
+  assert.equal(supersedeTracker.lastPrewarmError, undefined, "superseded prewarm abort must not record an error");
+  assert.equal(seenPrewarms.length, 2);
+  assert.equal(seenPrewarms[0]!.aborted, true, "stale in-flight background prewarm must be aborted when newer turn arrives");
+  assert.equal(seenPrewarms[1]!.chunks, 2);
+  assert.equal((await supersedeTracker.prewarmNow()).skipped, true, "same prefix already landed must skip");
+
+  // 3. Live evaluate cancels an in-flight background prewarm and marks the prefix warm so no redundant prewarm follows.
+  let bgAborted = false;
+  let bgStarted!: () => void;
+  const bgStartedP = new Promise<void>((r) => { bgStarted = r; });
+  const paths: string[] = [];
+  const evalFetch: FetchLike = (input, init) => {
+    const pathname = new URL(String(input)).pathname;
+    paths.push(pathname);
+    if (pathname === "/v1/prewarm") {
+      bgStarted();
+      return new Promise<Response>((resolveResp, rejectResp) => {
+        const onAbort = () => {
+          bgAborted = true;
+          rejectResp(new DOMException("Aborted", "AbortError"));
+        };
+        init?.signal?.addEventListener("abort", onAbort, { once: true });
+        setTimeout(() => resolveResp(jsonResponse({ ok: true })), 2000);
+      });
+    }
+    return Promise.resolve(jsonResponse({
+      model: TEST_ENDPOINT.modelId,
+      usage: { input_tokens: 40, output_tokens: 1 },
+      answers: { irreversible: { type: "noul", noul: 0.05 } },
+      s1: { cache_mode: "delta" },
+    }));
+  };
+  const evalTracker = new WardenS1SessionTracker({
+    sessionId: "sess-eval-warm",
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: evalFetch,
+  });
+  const evalJudge = createWardenS1Judge({
+    sessionTracker: evalTracker,
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: evalFetch,
+  });
+  evalTracker.appendTurn({ turnIndex: 1, role: "user", text: "Check safety" });
+  evalTracker.schedulePrewarm();
+  await bgStartedP;
+  await evalJudge.evaluate({ state: { action: "ls" }, questions: { irreversible: noul("Irreversible?") } });
+  assert.equal(bgAborted, true, "foreground evaluate must abort an in-flight background prewarm for the same session");
+  assert.equal((await evalTracker.prewarmNow()).skipped, true, "prefix cached during evaluate must not re-prewarm");
+  assert.deepEqual(paths, ["/v1/prewarm", "/v1/systemone"]);
+});
+
+test("createWardenS1Judge routes standalone rules choice checks statelessly with compact redacted state and no session-turn dilution", async () => {
+  const seen: Array<{ sid: string | null; body: Record<string, unknown> }> = [];
+  const mockFetch: FetchLike = async (_input, init) => {
+    const headers = new Headers(init?.headers);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    seen.push({ sid: headers.get("x-warden-session-id"), body });
+    const qs = (body.questions ?? {}) as Record<string, { type: string; criteria?: Record<string, string> }>;
+    const answers: Record<string, unknown> = {};
+    for (const [qid, q] of Object.entries(qs)) {
+      if (q.type === "choice") {
+        const keys = Object.keys(q.criteria ?? { compliant: "", violation: "" });
+        answers[qid] = qid === "which_edit"
+          ? { type: "choice", choice: keys[0] ?? "edit_1", confidence: 0.8, probabilities: { [keys[0] ?? "edit_1"]: 0.8 } }
+          : { type: "choice", choice: "violation", confidence: 0.82, probabilities: { compliant: 0.1, violation: 0.82, not_applicable: 0.05, insufficient_context: 0.03 } };
+      } else {
+        answers[qid] = { type: "noul", noul: 0.05 };
+      }
+    }
+    return jsonResponse({
+      model: TEST_ENDPOINT.modelId,
+      usage: { input_tokens: 120, output_tokens: Object.keys(qs).length },
+      answers,
+      s1: { cache_mode: body.stateless ? "stateless" : "delta" },
+    });
+  };
+
+  const tracker = new WardenS1SessionTracker({
+    sessionId: "sess-rules-iso",
+    pinnedHeader: "Goal: keep production code clean",
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: mockFetch,
+  });
+  tracker.appendTurn({ turnIndex: 1, role: "user", text: "Refactor cache module" });
+  tracker.appendTurn({ turnIndex: 2, role: "tool", tool: "read", text: "Very long unrelated history turn" });
+
+  const judge = createWardenS1Judge({
+    sessionTracker: tracker,
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: mockFetch,
+  });
+
+  const ruleQuestions = {
+    rule_no_console: choice("Does this introduce a violation?", {
+      compliant: "Follows rule",
+      violation: "Violates rule",
+      not_applicable: "Does not apply",
+      insufficient_context: "Not enough context",
+    }),
+    which_edit: choice("Which edit?", { edit_1: "first", edit_2: "second" }),
+  };
+  const ruleState = {
+    path: "src/app.ts",
+    edits: [{ id: "edit_1", newText: "console.log('sk-live-secret9988776655');" }],
+  };
+  assert.equal(isStandaloneRulesRequest(ruleState, ruleQuestions), true);
+  assert.equal(isStandaloneRulesRequest({ action: "git status" }, { irreversible: noul("Irreversible?") }), false);
+
+  const ruleRes = await ask(judge, { state: ruleState, questions: ruleQuestions });
+  assert.equal(ruleRes.ok, true);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.sid, "sess-rules-iso:rules");
+  assert.equal(seen[0]!.body.stateless, true);
+  assert.equal(seen[0]!.body.ephemeral_last_chunk, undefined);
+  assert.equal(seen[0]!.body.chunks, undefined);
+  const sentState = String(seen[0]!.body.state);
+  assert.equal(sentState.startsWith("## path\nsrc/app.ts\n\n## edits\n["), true, `expected compact standalone state, got: ${sentState}`);
+  assert.equal(sentState.includes("<turn"), false, "standalone rules must not be diluted with <turn> session history");
+  assert.equal(sentState.includes("sk-live-secret9988776655"), false, "standalone rules state must still redact secrets");
+
+  // Regular action check still uses full warm session prefix + ephemeral_last_chunk.
+  await judge.evaluate({ state: { action: "bash: npm test" }, questions: { irreversible: noul("Irreversible?") } });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1]!.sid, "sess-rules-iso");
+  assert.equal(seen[1]!.body.stateless, undefined);
+  assert.equal(seen[1]!.body.ephemeral_last_chunk, true);
+  assert.ok(String(seen[1]!.body.state).includes('<turn index="0"'));
 });

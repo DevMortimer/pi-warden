@@ -848,6 +848,22 @@ export interface RuleScoreEntry {
   rule?: Pick<Rule, "threshold" | "severity" | "sourceRef">;
 }
 
+function extractViolationProbability(answer: NonNullable<RuleAnswer>): number {
+  const probs = answer.probabilities;
+  if (probs && typeof probs === "object") {
+    const raw = probs.violation;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      if (raw <= 1) return raw;
+      let sum = 0;
+      for (const value of Object.values(probs)) {
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) sum += value;
+      }
+      return sum > 0 ? Math.max(0, Math.min(1, raw / sum)) : 1;
+    }
+  }
+  return answer.choice === "violation" ? 1 : 0;
+}
+
 /**
  * Scores and findings for one request's answers: a finding needs the rule's own cutoff when it set one, else the global
  * threshold, and the soft tier sits under that cutoff. Findings are ordered severity first, then the strongest score.
@@ -860,7 +876,7 @@ export function scoreAnswers(answers: Record<string, RuleAnswer | undefined>, en
   for (const entry of entries) {
     const answer = answers[entry.key];
     if (!answer || typeof answer.choice !== "string") continue;
-    const violation = answer.probabilities?.violation ?? (answer.choice === "violation" ? 1 : 0);
+    const violation = extractViolationProbability(answer);
     const outcome = (answer.choice in OUTCOMES ? answer.choice : "insufficient_context") as RuleOutcome;
     const score: RuleScore = {
       id: entry.id, name: entry.name, outcome, violation,

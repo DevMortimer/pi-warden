@@ -9,25 +9,26 @@ const MLX_PY_PART_1 = String.raw`#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
+import errno
 import gc
 import hashlib
 import hmac
-import itertools
 import json
 import math
 import mmap
 import os
 import pickle
-import queue
 import re
+import select
 import signal
+import socket
 import sys
 import tempfile
 import threading
 import time
 import uuid
 import zlib
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1122,6 +1123,269 @@ def _build_reused_accumulators(
     return out_sums, out_counts
 
 
+DEFAULT_LOG_MAX_BYTES = 2 * 1024 * 1024
+MAX_PENDING_PREWARMS = 32
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+_CLIENT_DISCONNECT_ERRNOS = frozenset({errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED, errno.EBADF})
+
+
+class ClientDisconnectedError(Exception):
+    """Raised when an HTTP peer closes its socket before or during inference."""
+
+
+def _is_client_disconnect(exc: BaseException | None) -> bool:
+    if isinstance(exc, _CLIENT_DISCONNECT_ERRORS):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _CLIENT_DISCONNECT_ERRNOS:
+        return True
+    return False
+
+
+def _socket_disconnected(sock: Any) -> bool:
+    if sock is None:
+        return False
+    try:
+        fd = sock.fileno()
+        if fd < 0:
+            return True
+        readable, _, _ = select.select([fd], [], [], 0.0)
+        if not readable:
+            return False
+        peek = sock.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0))
+        return len(peek) == 0
+    except BlockingIOError:
+        return False
+    except OSError as exc:
+        return _is_client_disconnect(exc)
+
+
+def _rotate_log_file_bounded(path: Path, max_bytes: int, force: bool = False) -> None:
+    if not path.exists():
+        return
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if not force and size < max_bytes:
+        return
+    if size <= 0:
+        return
+    backup = path.with_name(f"{path.name}.1")
+    if size > max_bytes:
+        # Preserve only the newest max_bytes tail when rotating an already-oversized log so total disk stays <= 2 * max_bytes.
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.1.tmp")
+        try:
+            with open(path, "rb") as src:
+                src.seek(size - max_bytes)
+                tail = src.read(max_bytes)
+            fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as dst:
+                dst.write(tail)
+            os.replace(tmp, backup)
+            path.unlink(missing_ok=True)
+            return
+        except OSError:
+            tmp.unlink(missing_ok=True)
+    try:
+        os.replace(path, backup)
+    except OSError:
+        path.unlink(missing_ok=True)
+
+
+class _RotatingLogStream:
+    """Thread-safe size-bounded log stream (active + 1 backup <= 2 * max_bytes) for long-lived daemons."""
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def __init__(self, path: Path, max_bytes: int = DEFAULT_LOG_MAX_BYTES):
+        self.path = Path(path)
+        self.max_bytes = max(1024, int(max_bytes))
+        self._lock = threading.Lock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_log_file_bounded(self.path, self.max_bytes)
+        self._fh = self._open_handle()
+        self._dup_stdio()
+
+    def _open_handle(self):
+        fd = os.open(str(self.path), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        return os.fdopen(fd, "ab", buffering=0)
+
+    def _dup_stdio(self) -> None:
+        # Redirect OS fds 1 and 2 onto the active log file so native writes follow live rotation and old inodes close.
+        try:
+            target_fd = self._fh.fileno()
+            os.dup2(target_fd, 1)
+            os.dup2(target_fd, 2)
+        except OSError:
+            return
+
+    def _rotate_locked(self) -> None:
+        self._fh.flush()
+        self._fh.close()
+        _rotate_log_file_bounded(self.path, self.max_bytes, force=True)
+        self._fh = self._open_handle()
+        self._dup_stdio()
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        raw = data.encode("utf-8", errors="replace")
+        if len(raw) > self.max_bytes:
+            raw = raw[-self.max_bytes :]
+        with self._lock:
+            if self._fh.closed:
+                self._fh = self._open_handle()
+            try:
+                cur_size = os.fstat(self._fh.fileno()).st_size
+            except OSError:
+                cur_size = 0
+            if cur_size > 0 and cur_size + len(raw) > self.max_bytes:
+                self._rotate_locked()
+            self._fh.write(raw)
+        return len(data)
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._fh.closed:
+                self._fh.flush()
+
+    def isatty(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._fh.closed:
+                self._fh.flush()
+                self._fh.close()
+
+
+def _superseded_prewarm_response(sid: str | None) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "skipped": True,
+        "superseded": True,
+        "session_id": sid or "",
+        "runtime": "mlx",
+        "state_tokens": 0,
+        "prefix_reuse_tokens": 0,
+        "delta_tokens": 0,
+        "cache_mode": "superseded",
+        "boundary_healed": False,
+        "page_tier": "SKIPPED",
+        "recheckpointed": False,
+        "swap_ms": 0.0,
+        "prefill_ms": 0.0,
+        "salience": [],
+        "chunks": [],
+    }
+
+
+def _session_queue_key(explicit_sid: str | None, payload: Any) -> str:
+    raw = explicit_sid or (payload.get("session_id") if isinstance(payload, dict) else None)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "__default__"
+
+
+class _WardenPriorityQueue:
+    """Evaluate-first scheduler with latest-wins per-session prewarm coalescing."""
+
+    def __init__(self, max_pending_prewarms: int = MAX_PENDING_PREWARMS):
+        self._cond = threading.Condition()
+        self._high_q: deque[tuple[str, Any, Future | None, Any]] = deque()
+        self._pending_prewarms: OrderedDict[str, tuple[Any, Future, Any]] = OrderedDict()
+        self._max_pending_prewarms = max(1, int(max_pending_prewarms))
+        self._stop = False
+        self.prewarms_coalesced = 0
+        self.prewarms_dropped = 0
+
+    def _resolve_superseded(self, fut: Future | None, sid: str) -> None:
+        if fut is not None and not fut.done():
+            fut.set_result(_superseded_prewarm_response(sid))
+
+    def put_high(
+        self,
+        op: str,
+        arg: Any,
+        fut: Future | None,
+        cancel_check: Any = None,
+        drop_prewarm_sid: str | None = None,
+        drop_all_prewarms: bool = False,
+    ) -> None:
+        with self._cond:
+            if self._stop:
+                if fut is not None and not fut.done():
+                    fut.set_exception(ClientDisconnectedError("server shutting down"))
+                return
+            if drop_all_prewarms and self._pending_prewarms:
+                for ev_sid, (_, ev_fut, _) in list(self._pending_prewarms.items()):
+                    self._resolve_superseded(ev_fut, ev_sid)
+                    self.prewarms_dropped += 1
+                self._pending_prewarms.clear()
+            elif drop_prewarm_sid and drop_prewarm_sid in self._pending_prewarms:
+                _, old_fut, _ = self._pending_prewarms.pop(drop_prewarm_sid)
+                self._resolve_superseded(old_fut, drop_prewarm_sid)
+                self.prewarms_dropped += 1
+            self._high_q.append((op, arg, fut, cancel_check))
+            self._cond.notify()
+
+    def put_prewarm(self, sid_key: str, arg: Any, fut: Future, cancel_check: Any = None) -> None:
+        with self._cond:
+            if self._stop:
+                self._resolve_superseded(fut, sid_key)
+                self.prewarms_dropped += 1
+                return
+            if sid_key in self._pending_prewarms:
+                _, old_fut, _ = self._pending_prewarms.pop(sid_key)
+                self._resolve_superseded(old_fut, sid_key)
+                self.prewarms_coalesced += 1
+            self._pending_prewarms[sid_key] = (arg, fut, cancel_check)
+            self._pending_prewarms.move_to_end(sid_key)
+            while len(self._pending_prewarms) > self._max_pending_prewarms:
+                ev_sid, (_, ev_fut, _) = self._pending_prewarms.popitem(last=False)
+                self._resolve_superseded(ev_fut, ev_sid)
+                self.prewarms_dropped += 1
+            self._cond.notify()
+
+    def put_stop(self) -> None:
+        with self._cond:
+            self._stop = True
+            while self._high_q:
+                _, _, pending_fut, _ = self._high_q.popleft()
+                if pending_fut is not None and not pending_fut.done():
+                    pending_fut.set_exception(ClientDisconnectedError("server shutting down"))
+            for ev_sid, (_, ev_fut, _) in list(self._pending_prewarms.items()):
+                self._resolve_superseded(ev_fut, ev_sid)
+                self.prewarms_dropped += 1
+            self._pending_prewarms.clear()
+            self._cond.notify_all()
+
+    def get(self) -> tuple[str, Any, Future | None, Any]:
+        with self._cond:
+            while True:
+                if self._stop:
+                    return ("stop", None, None, None)
+                if self._high_q:
+                    return self._high_q.popleft()
+                if self._pending_prewarms:
+                    _, (arg, fut, cancel_check) = self._pending_prewarms.popitem(last=False)
+                    return ("prewarm", arg, fut, cancel_check)
+                self._cond.wait()
+
+    def record_prewarm_dropped(self) -> None:
+        with self._cond:
+            self.prewarms_dropped += 1
+
+    def counts(self) -> tuple[int, int]:
+        with self._cond:
+            return self.prewarms_coalesced, self.prewarms_dropped
+
+    def empty(self) -> bool:
+        with self._cond:
+            return not self._high_q and not self._pending_prewarms
+
+
 class WardenS1ServerEngine:
     """Singleton weight-pinned Metal engine with priority queue and L1/L2/L3 session paging."""
 
@@ -1164,11 +1428,11 @@ class WardenS1ServerEngine:
         self._active_chunk_reprs: mx.array | None = None
         self.pager = TieredSessionPager(ram_slots=ram_slots, page_dir=page_dir)
 
-        self._seq = itertools.count()
-        self._req_q: queue.PriorityQueue[tuple[int, int, str, Any, Future | None]] = queue.PriorityQueue()
+        self._req_q = _WardenPriorityQueue()
         self._activity_lock = threading.Lock()
         self._in_flight = 0
         self._last_activity = time.monotonic()
+        self._client_disconnects = 0
 
         self.requests_served = 0
         self.prewarms_served = 0
@@ -1188,9 +1452,13 @@ class WardenS1ServerEngine:
         self._worker.start()
 
     def stop(self) -> None:
-        self._req_q.put((-1, next(self._seq), "stop", None, None))
+        self._req_q.put_stop()
         self._worker.join(timeout=5.0)
         self.pager.close()
+
+    def record_client_disconnect(self) -> None:
+        with self._activity_lock:
+            self._client_disconnects += 1
 
     def _touch_activity(self) -> None:
         with self._activity_lock:
@@ -1204,10 +1472,17 @@ class WardenS1ServerEngine:
 
     def _gpu_worker_loop(self) -> None:
         while True:
-            _, _, op, arg, fut = self._req_q.get()
+            op, arg, fut, cancel_check = self._req_q.get()
             if op == "stop":
                 break
             is_inference = op in ("eval", "prewarm", "salience")
+            if is_inference and cancel_check is not None and cancel_check():
+                self.record_client_disconnect()
+                if op == "prewarm":
+                    self._req_q.record_prewarm_dropped()
+                if fut is not None and not fut.done():
+                    fut.set_exception(ClientDisconnectedError("client disconnected before GPU execution"))
+                continue
             if is_inference:
                 with self._activity_lock:
                     self._in_flight += 1
@@ -1215,7 +1490,7 @@ class WardenS1ServerEngine:
             try:
                 if op == "eval":
                     payload, sid = arg
-                    result = self._evaluate_on_gpu(payload, sid)
+                    result = self._evaluate_on_gpu(payload, sid, cancel_check=cancel_check)
                 elif op == "prewarm":
                     payload, sid = arg
                     result = self._prewarm_on_gpu(payload, sid)
@@ -1239,14 +1514,18 @@ class WardenS1ServerEngine:
                 else:
                     raise ValueError(f"Unknown op: {op}")
                 self._refresh_stats_snapshot_on_gpu()
-                if fut is not None:
+                if fut is not None and not fut.done():
                     fut.set_result(result)
+            except ClientDisconnectedError as exc:
+                self.record_client_disconnect()
+                if fut is not None and not fut.done():
+                    fut.set_exception(exc)
             except Exception as exc:
                 try:
                     self._refresh_stats_snapshot_on_gpu()
                 except Exception:
                     pass
-                if fut is not None:
+                if fut is not None and not fut.done():
                     fut.set_exception(exc)
             finally:
                 if is_inference:
@@ -1254,41 +1533,80 @@ class WardenS1ServerEngine:
                         self._in_flight = max(0, self._in_flight - 1)
                         self._last_activity = time.monotonic()
 
-    def _submit(self, op: str, arg: Any = None, priority: int = 0) -> Any:
+    def _submit_high(
+        self,
+        op: str,
+        arg: Any = None,
+        cancel_check: Any = None,
+        drop_prewarm_sid: str | None = None,
+        drop_all_prewarms: bool = False,
+    ) -> Any:
         fut: Future = Future()
-        self._req_q.put((priority, next(self._seq), op, arg, fut))
+        self._req_q.put_high(
+            op,
+            arg,
+            fut,
+            cancel_check=cancel_check,
+            drop_prewarm_sid=drop_prewarm_sid,
+            drop_all_prewarms=drop_all_prewarms,
+        )
         return fut.result()
 
-    def evaluate(self, payload: dict[str, Any], session_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
-        return self._submit("eval", (payload, session_id), priority=0)
+    def evaluate(
+        self,
+        payload: dict[str, Any],
+        session_id: str | None = None,
+        cancel_check: Any = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        stateless = bool(isinstance(payload, dict) and payload.get("stateless", False))
+        drop_sid = None if stateless else _session_queue_key(session_id, payload)
+        return self._submit_high("eval", (payload, session_id), cancel_check=cancel_check, drop_prewarm_sid=drop_sid)
 
-    def prewarm(self, payload: dict[str, Any], session_id: str | None = None) -> dict[str, Any]:
-        return self._submit("prewarm", (payload, session_id), priority=1)
+    def prewarm(
+        self,
+        payload: dict[str, Any],
+        session_id: str | None = None,
+        cancel_check: Any = None,
+    ) -> dict[str, Any]:
+        sid_key = _session_queue_key(session_id, payload)
+        fut: Future = Future()
+        self._req_q.put_prewarm(sid_key, (payload, session_id), fut, cancel_check=cancel_check)
+        return fut.result()
 
-    def salience(self, payload: dict[str, Any], session_id: str | None = None) -> dict[str, Any]:
-        return self._submit("salience", (payload, session_id), priority=0)
+    def salience(
+        self,
+        payload: dict[str, Any],
+        session_id: str | None = None,
+        cancel_check: Any = None,
+    ) -> dict[str, Any]:
+        return self._submit_high("salience", (payload, session_id), cancel_check=cancel_check)
 
     def reset_cache(self) -> None:
-        self._submit("reset", None, priority=0)
+        self._submit_high("reset", None, drop_all_prewarms=True)
 
     def drop_session(self, session_id: str) -> dict[str, Any]:
-        return self._submit("drop_session", session_id, priority=0)
+        return self._submit_high("drop_session", session_id, drop_prewarm_sid=session_id.strip())
 
     def evict_to_disk(self, session_id: str | None = None) -> dict[str, Any]:
-        return self._submit("evict_to_disk", session_id, priority=0)
+        return self._submit_high("evict_to_disk", session_id)
 
     def stats(self) -> dict[str, Any]:
         snap = self._stats_snapshot
         with self._activity_lock:
             in_flight = self._in_flight
+            disconnects = self._client_disconnects
             if in_flight > 0 or not self._req_q.empty():
                 idle_sec = 0.0
             else:
                 idle_sec = max(0.0, time.monotonic() - self._last_activity)
+        coalesced, dropped = self._req_q.counts()
         return {
             **snap,
             "idle_sec": round(idle_sec, 2),
             "in_flight": in_flight,
+            "client_disconnects": disconnects,
+            "prewarms_coalesced": coalesced,
+            "prewarms_dropped": dropped,
         }
 
     def stats_with_recent(self) -> dict[str, Any]:
@@ -1645,7 +1963,12 @@ class WardenS1ServerEngine:
             "chunks": chunks_out,
         }
 
-    def _evaluate_on_gpu(self, payload: dict[str, Any], explicit_sid: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _evaluate_on_gpu(
+        self,
+        payload: dict[str, Any],
+        explicit_sid: str | None,
+        cancel_check: Any = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         state = payload.get("state")
         questions = payload.get("questions")
         req_model = str(payload.get("model") or self.model_id)
@@ -1676,6 +1999,7 @@ class WardenS1ServerEngine:
 
         t_start = time.perf_counter()
         mx.reset_peak_memory()
+        stateless = bool(payload.get("stateless", False))
         ephemeral_last_chunk = bool(payload.get("ephemeral_last_chunk", False))
         forked = False
         prefix_reuse = 0
@@ -1689,7 +2013,38 @@ class WardenS1ServerEngine:
         chunk_reprs: mx.array | None = None
         t_probe0 = t_start
 
-        if ephemeral_last_chunk and len(chunk_spans) >= 2:
+        if stateless:
+            # Stateless rule/diff checks run on an isolated temporary cache so they keep full standalone calibration and never evict L1 session state.
+            t_pref0 = time.perf_counter()
+            tmp_kv_bits = 4 if len(ids) > 65536 else None
+            tmp_sess = self.eng.encode_prefix(ids, chunk_spans=chunk_spans, kv_bits=tmp_kv_bits, prefill_step=2048)
+            prefill_ms = (time.perf_counter() - t_pref0) * 1000.0
+            delta_len = len(ids)
+            cache_mode = "stateless"
+            page_tier = "STATELESS"
+            tmp_cache = tmp_sess["cache"]
+            tmp_snaps = clone_arrays_snapshots(tmp_cache)
+            chunk_reprs = tmp_sess["chunk_reprs"]
+            assert chunk_reprs is not None
+            eval_len = len(ids)
+            t_probe0 = time.perf_counter()
+            try:
+                for q_ids in q_ids_list:
+                    if cancel_check is not None and cancel_check():
+                        raise ClientDisconnectedError("client disconnected during stateless probe loop")
+                    restore_cache_from_prefix(tmp_cache, tmp_snaps, eval_len)
+                    h = self.eng.model.model(mx.array([q_ids], dtype=mx.int32), cache=tmp_cache)
+                    q_vec = h[0, -1].astype(mx.float32)
+                    mx.eval(q_vec)
+                    q_vecs.append(q_vec)
+                    del h
+            finally:
+                del tmp_snaps, tmp_cache, tmp_sess
+                if mx.get_active_memory() > 920 * 1024 * 1024:
+                    mx.clear_cache()
+            forked = True
+
+        if not forked and ephemeral_last_chunk and len(chunk_spans) >= 2:
             prefix_spans_raw = chunk_spans[:-1]
             prefix_meta_raw = chunk_meta[:-1]
             cand_token_start = chunk_spans[-1][0]
@@ -1736,6 +2091,8 @@ class WardenS1ServerEngine:
                         t_probe0 = time.perf_counter()
                         eval_len = len(ids)
                         for q_ids in q_ids_list:
+                            if cancel_check is not None and cancel_check():
+                                raise ClientDisconnectedError("client disconnected during forked probe loop")
                             restore_cache_from_prefix(cache, cand_snaps, eval_len)
                             h = self.eng.model.model(mx.array([q_ids], dtype=mx.int32), cache=cache)
                             q_vec = h[0, -1].astype(mx.float32)
@@ -1758,14 +2115,18 @@ class WardenS1ServerEngine:
             prefix_len = len(ids)
             assert cache is not None and snaps is not None and chunk_reprs is not None
 
-            for q_ids in q_ids_list:
+            try:
+                for q_ids in q_ids_list:
+                    if cancel_check is not None and cancel_check():
+                        raise ClientDisconnectedError("client disconnected during probe loop")
+                    restore_cache_from_prefix(cache, snaps, prefix_len)
+                    h = self.eng.model.model(mx.array([q_ids], dtype=mx.int32), cache=cache)
+                    q_vec = h[0, -1].astype(mx.float32)
+                    mx.eval(q_vec)
+                    q_vecs.append(q_vec)
+                    del h
+            finally:
                 restore_cache_from_prefix(cache, snaps, prefix_len)
-                h = self.eng.model.model(mx.array([q_ids], dtype=mx.int32), cache=cache)
-                q_vec = h[0, -1].astype(mx.float32)
-                mx.eval(q_vec)
-                q_vecs.append(q_vec)
-                del h
-            restore_cache_from_prefix(cache, snaps, prefix_len)
 
         assert chunk_reprs is not None
 
@@ -1982,23 +2343,53 @@ def make_handler(engine: WardenS1ServerEngine, token: str, shutdown_cb: Any):
         def log_message(self, format: str, *args: Any) -> None:
             return
 
+        def _client_disconnected(self) -> bool:
+            return _socket_disconnected(getattr(self, "connection", None))
+
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except OSError as exc:
+                if _is_client_disconnect(exc):
+                    self.close_connection = True
+                    engine.record_client_disconnect()
+                    return
+                raise
+
+        def finish(self) -> None:
+            try:
+                super().finish()
+            except OSError as exc:
+                if _is_client_disconnect(exc):
+                    self.close_connection = True
+                    return
+                raise
+
         def _authorized(self) -> bool:
             if not expected_auth:
                 return True
             got = self.headers.get("Authorization", "")
             return hmac.compare_digest(got, expected_auth)
 
-        def _send_json(self, status: int, body: Any, extra_headers: dict[str, str] | None = None) -> None:
+        def _send_json(self, status: int, body: Any, extra_headers: dict[str, str] | None = None) -> bool:
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("x-typesafe-request-id", f"ws1-{uuid.uuid4().hex[:12]}")
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("x-typesafe-request-id", f"ws1-{uuid.uuid4().hex[:12]}")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+                return True
+            except OSError as exc:
+                if _is_client_disconnect(exc):
+                    self.close_connection = True
+                    engine.record_client_disconnect()
+                    return False
+                raise
 
         def do_GET(self) -> None:
             if not self._authorized():
@@ -2034,8 +2425,21 @@ def make_handler(engine: WardenS1ServerEngine, token: str, shutdown_cb: Any):
                 self._send_json(401, {"error": "Unauthorized"})
                 return
             path = self.path.split("?", 1)[0]
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0:
+                    raise ValueError("negative Content-Length")
+            except ValueError as exc:
+                self._send_json(400, {"error": f"Invalid Content-Length: {exc}"})
+                return
+            try:
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+            except OSError as exc:
+                if _is_client_disconnect(exc):
+                    self.close_connection = True
+                    engine.record_client_disconnect()
+                    return
+                raise
             try:
                 body = json.loads(raw.decode("utf-8")) if raw.strip() else {}
             except Exception as exc:
@@ -2044,8 +2448,8 @@ def make_handler(engine: WardenS1ServerEngine, token: str, shutdown_cb: Any):
 
             sid = self.headers.get("X-Warden-Session-Id")
             try:
-                if path == "/v1/systemone":
-                    resp, tel = engine.evaluate(body, session_id=sid)
+                if path in ("/v1/systemone", "/v1/evaluate"):
+                    resp, tel = engine.evaluate(body, session_id=sid, cancel_check=self._client_disconnected)
                     self._send_json(
                         200,
                         resp,
@@ -2061,10 +2465,10 @@ def make_handler(engine: WardenS1ServerEngine, token: str, shutdown_cb: Any):
                     )
                     return
                 if path == "/v1/prewarm":
-                    self._send_json(200, engine.prewarm(body, session_id=sid))
+                    self._send_json(200, engine.prewarm(body, session_id=sid, cancel_check=self._client_disconnected))
                     return
                 if path == "/v1/salience":
-                    self._send_json(200, engine.salience(body, session_id=sid))
+                    self._send_json(200, engine.salience(body, session_id=sid, cancel_check=self._client_disconnected))
                     return
                 if path == "/admin/reset_cache":
                     engine.reset_cache()
@@ -2086,6 +2490,15 @@ def make_handler(engine: WardenS1ServerEngine, token: str, shutdown_cb: Any):
                     threading.Thread(target=shutdown_cb, daemon=True).start()
                     return
                 self._send_json(404, {"error": f"Not found: {path}"})
+            except ClientDisconnectedError:
+                self.close_connection = True
+                return
+            except OSError as e:
+                if _is_client_disconnect(e):
+                    self.close_connection = True
+                    engine.record_client_disconnect()
+                    return
+                self._send_json(500, {"error": f"{type(e).__name__}: {e}"})
             except ValueError as e:
                 self._send_json(422, {"error": str(e)})
             except Exception as e:
@@ -2098,6 +2511,18 @@ class WardenHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
 
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], on_disconnect: Any = None):
+        self._on_disconnect = on_disconnect
+        super().__init__(server_address, handler_cls)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if _is_client_disconnect(exc):
+            if self._on_disconnect is not None:
+                self._on_disconnect()
+            return
+        super().handle_error(request, client_address)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Singleton <1GiB Warden-S1 MLX loopback daemon")
@@ -2109,11 +2534,20 @@ def main() -> None:
     parser.add_argument("--ram-slots", type=int, default=12)
     parser.add_argument("--page-dir", type=Path, default=None)
     parser.add_argument("--log-jsonl", type=Path, default=None)
+    parser.add_argument("--log-file", type=Path, default=None)
+    parser.add_argument("--log-max-bytes", type=int, default=DEFAULT_LOG_MAX_BYTES)
     parser.add_argument("--state-file", type=Path, default=None)
     parser.add_argument("--idle-shutdown-sec", type=int, default=1800)
     parser.add_argument("--token", type=str, default="")
     parser.add_argument("--instance-id", type=str, default="")
     args = parser.parse_args()
+
+    log_stream: _RotatingLogStream | None = None
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    if args.log_file is not None:
+        log_stream = _RotatingLogStream(args.log_file, max_bytes=args.log_max_bytes)
+        sys.stdout = log_stream
+        sys.stderr = log_stream
 
     instance_id = args.instance_id or uuid.uuid4().hex
     token = args.token or uuid.uuid4().hex + uuid.uuid4().hex
@@ -2140,7 +2574,11 @@ def main() -> None:
         if server is not None:
             server.shutdown()
 
-    server = WardenHTTPServer((args.host, args.port), make_handler(engine, token, trigger_shutdown))
+    server = WardenHTTPServer(
+        (args.host, args.port),
+        make_handler(engine, token, trigger_shutdown),
+        on_disconnect=engine.record_client_disconnect,
+    )
     bound_host, bound_port = server.server_address
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -2193,6 +2631,10 @@ def main() -> None:
         engine.stop()
         _remove_state_file_if_owned(args.state_file, instance_id)
         _remove_state_file_if_owned(pid_file, instance_id)
+        if log_stream is not None:
+            sys.stdout = orig_stdout
+            sys.stderr = orig_stderr
+            log_stream.close()
 
 
 if __name__ == "__main__":

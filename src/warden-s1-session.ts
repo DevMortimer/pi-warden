@@ -39,6 +39,7 @@ const EXCERPT_MAX_CHARS = 140;
 const FLOAT_EPSILON = 1e-12;
 const MAX_COMPACTION_ITERATIONS = 32;
 const MAX_COALESCED_PREWARM_PASSES = 16;
+const DEFAULT_PREWARM_TIMEOUT_MS = 15_000;
 // A daemon that failed to start is left alone this long, so a broken install costs one spawn per window, not one per turn.
 const DAEMON_RETRY_MS = 30_000;
 
@@ -131,6 +132,8 @@ export interface SessionTrackerOptions {
   readonly compactUnpinnedBlockTokens?: number | undefined;
   readonly compactKeepBudgetTokens?: number | undefined;
   readonly salienceKeepThreshold?: number | undefined;
+  readonly prewarmEnabled?: boolean | (() => boolean) | undefined;
+  readonly prewarmTimeoutMs?: number | undefined;
 }
 
 export type NoulAbstentionPolarity = "risk" | "proceed" | "approval";
@@ -362,8 +365,14 @@ export class WardenS1SessionTracker {
   private _prewarmCount = 0;
   private _prewarmVersion = 0;
   private _lastPrewarmedVersion = -1;
+  private _lastPrewarmedPrefix: string | null = null;
   private _prewarmDirty = false;
   private _prewarmInFlight: Promise<PrewarmResult> | null = null;
+  private _bgPrewarmAbort: AbortController | null = null;
+  private _bgPrewarmVersion = -1;
+  private _activeEvalCount = 0;
+  private _prewarmEnabled: boolean | (() => boolean);
+  private readonly prewarmTimeoutMs: number;
   private _compactionInFlight: Promise<CompactionResult> | null = null;
   private _lastPrewarmError: string | undefined;
 
@@ -375,6 +384,8 @@ export class WardenS1SessionTracker {
     this.compactUnpinnedBlockTokens = options.compactUnpinnedBlockTokens ?? COMPACT_UNPINNED_BLOCK_TOKENS;
     this.compactKeepBudgetTokens = options.compactKeepBudgetTokens ?? COMPACT_KEEP_BUDGET_TOKENS;
     this.salienceKeepThreshold = options.salienceKeepThreshold ?? SALIENCE_KEEP_THRESHOLD;
+    this._prewarmEnabled = options.prewarmEnabled ?? true;
+    this.prewarmTimeoutMs = options.prewarmTimeoutMs ?? DEFAULT_PREWARM_TIMEOUT_MS;
     if (options.pinnedHeader !== undefined && options.pinnedHeader.length > 0) {
       this.setPinnedHeader(options.pinnedHeader);
     }
@@ -416,7 +427,58 @@ export class WardenS1SessionTracker {
     return this._lastPrewarmError;
   }
 
+  get prewarmEnabled(): boolean {
+    return typeof this._prewarmEnabled === "function" ? Boolean(this._prewarmEnabled()) : this._prewarmEnabled;
+  }
+
+  setPrewarmEnabled(enabled: boolean | (() => boolean)): void {
+    this._prewarmEnabled = enabled;
+    if (!this.prewarmEnabled) {
+      this.cancelPendingPrewarm();
+    }
+  }
+
+  private isPrefixWarmed(): boolean {
+    return !this._needsRecheckpoint
+      && (this._prewarmVersion === this._lastPrewarmedVersion
+        || (this._lastPrewarmedPrefix !== null && this._lastPrewarmedPrefix === this._prefixText));
+  }
+
+  cancelPendingPrewarm(): void {
+    this._prewarmDirty = false;
+    if (this._bgPrewarmAbort !== null) {
+      const controller = this._bgPrewarmAbort;
+      this._bgPrewarmAbort = null;
+      controller.abort(new DOMException("Prewarm superseded", "AbortError"));
+    }
+  }
+
+  /** Records that the daemon already cached this exact prefix (e.g. via a live evaluate), avoiding a redundant prewarm. */
+  markPrefixWarmed(version: number, prefixText: string, compactionCount?: number): void {
+    if (version !== this._prewarmVersion && prefixText !== this._prefixText) return;
+    this._lastPrewarmedVersion = Math.max(this._lastPrewarmedVersion, version);
+    if (this._prefixText === prefixText) {
+      this._lastPrewarmedPrefix = prefixText;
+    }
+    if (compactionCount !== undefined && this._compactionCount === compactionCount) {
+      this._needsRecheckpoint = false;
+    }
+  }
+
+  /** Marks an active foreground evaluation and cancels any queued background prewarm for this session. */
+  beginEvaluation(): () => void {
+    this._activeEvalCount += 1;
+    this.cancelPendingPrewarm();
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this._activeEvalCount = Math.max(0, this._activeEvalCount - 1);
+    };
+  }
+
   reset(newSessionId?: string): void {
+    this.cancelPendingPrewarm();
     if (newSessionId !== undefined && newSessionId.trim().length > 0) {
       this._sessionId = newSessionId.trim();
     }
@@ -427,6 +489,8 @@ export class WardenS1SessionTracker {
     this._compactionCount += 1;
     this._prewarmVersion += 1;
     this._lastPrewarmedVersion = -1;
+    this._lastPrewarmedPrefix = null;
+    this._bgPrewarmVersion = -1;
     this._prewarmDirty = false;
     this._lastPrewarmError = undefined;
   }
@@ -680,23 +744,45 @@ export class WardenS1SessionTracker {
   }
 
   schedulePrewarm(): void {
+    if (!this.prewarmEnabled || !this.resolveEndpoint) return;
+    if (this._chunks.length === 0 || this.isPrefixWarmed()) return;
+    if (this._activeEvalCount > 0) return;
     this._prewarmDirty = true;
-    if (this._prewarmInFlight !== null) return;
-    const run = this.runPrewarmLoop().finally(() => {
+    if (this._prewarmInFlight !== null) {
+      // Abort an older in-flight background prewarm so the daemon drops it before Metal execution and coalesces to the latest turns.
+      if (this._bgPrewarmAbort !== null && this._bgPrewarmVersion < this._prewarmVersion) {
+        const stale = this._bgPrewarmAbort;
+        this._bgPrewarmAbort = null;
+        stale.abort(new DOMException("Prewarm superseded", "AbortError"));
+      }
+      return;
+    }
+    const run = this.runPrewarmLoop(undefined, true).finally(() => {
       if (this._prewarmInFlight === run) this._prewarmInFlight = null;
     });
     this._prewarmInFlight = run;
     run.catch(() => {
-      // Background pre-warming must never surface unhandled rejections to Pi's event loop.
+      this._prewarmDirty = false;
     });
   }
 
   async prewarmNow(signal?: AbortSignal): Promise<PrewarmResult> {
+    if (!this.prewarmEnabled || !this.resolveEndpoint) {
+      return { ok: true, skipped: true, prefixTokens: this._totalTokens };
+    }
+    if (this._chunks.length === 0 || this.isPrefixWarmed()) {
+      return { ok: true, skipped: true, prefixTokens: this._totalTokens };
+    }
     this._prewarmDirty = true;
     while (this._prewarmInFlight !== null) {
+      if (this._bgPrewarmAbort !== null && this._bgPrewarmVersion < this._prewarmVersion) {
+        const stale = this._bgPrewarmAbort;
+        this._bgPrewarmAbort = null;
+        stale.abort(new DOMException("Prewarm superseded", "AbortError"));
+      }
       const inflight = this._prewarmInFlight;
       await inflight;
-      if (!this._prewarmDirty && this._lastPrewarmedVersion === this._prewarmVersion && !this._needsRecheckpoint) {
+      if (!this._prewarmDirty && this.isPrefixWarmed()) {
         return {
           ok: this._lastPrewarmError === undefined,
           prefixTokens: this._totalTokens,
@@ -704,20 +790,25 @@ export class WardenS1SessionTracker {
         };
       }
     }
-    const run = this.runPrewarmLoop(signal).finally(() => {
+    const run = this.runPrewarmLoop(signal, false).finally(() => {
       if (this._prewarmInFlight === run) this._prewarmInFlight = null;
     });
     this._prewarmInFlight = run;
     return run;
   }
 
-  private async runPrewarmLoop(signal?: AbortSignal): Promise<PrewarmResult> {
+  private async runPrewarmLoop(signal?: AbortSignal, isBackground = false): Promise<PrewarmResult> {
     let lastResult: PrewarmResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
     let passes = 0;
 
     while (this._prewarmDirty && passes < MAX_COALESCED_PREWARM_PASSES) {
       this._prewarmDirty = false;
       passes += 1;
+
+      if (!this.prewarmEnabled || !this.resolveEndpoint) {
+        lastResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
+        break;
+      }
 
       if (this._chunks.length === 0) {
         lastResult = { ok: true, skipped: true, prefixTokens: 0 };
@@ -728,12 +819,12 @@ export class WardenS1SessionTracker {
         await this.compactIfNeeded(signal);
       }
 
-      if (this._prewarmVersion === this._lastPrewarmedVersion && !this._needsRecheckpoint) {
+      if (this.isPrefixWarmed()) {
         lastResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
         break;
       }
 
-      if (!this.resolveEndpoint) {
+      if (isBackground && this._activeEvalCount > 0) {
         lastResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
         break;
       }
@@ -759,6 +850,23 @@ export class WardenS1SessionTracker {
       const state = this._prefixText;
       const chunks = this.describeChunks();
       const prefixTokens = this._totalTokens;
+      let bgAbort: AbortController | null = null;
+      let bgTimer: ReturnType<typeof setTimeout> | undefined;
+      let bgTimedOut = false;
+      let reqSignal: AbortSignal | undefined = signal;
+      if (isBackground && !signal) {
+        bgAbort = new AbortController();
+        this._bgPrewarmAbort = bgAbort;
+        this._bgPrewarmVersion = snapshotVersion;
+        reqSignal = bgAbort.signal;
+        if (this.prewarmTimeoutMs > 0) {
+          bgTimer = setTimeout(() => {
+            bgTimedOut = true;
+            bgAbort?.abort(new DOMException("Prewarm timed out", "TimeoutError"));
+          }, this.prewarmTimeoutMs);
+          bgTimer.unref?.();
+        }
+      }
 
       try {
         this._prewarmCount += 1;
@@ -770,7 +878,7 @@ export class WardenS1SessionTracker {
             "X-Warden-Session-Id": this._sessionId,
           },
           body: JSON.stringify({ model: endpoint.modelId, state, chunks, recheckpoint }),
-          ...(signal ? { signal } : {}),
+          ...(reqSignal ? { signal: reqSignal } : {}),
         });
         if (!response.ok) {
           const message = `Warden-S1 prewarm returned HTTP ${response.status}.`;
@@ -785,6 +893,10 @@ export class WardenS1SessionTracker {
         } catch {
           body = undefined;
         }
+        if (body?.superseded === true) {
+          lastResult = { ok: true, skipped: true, prefixTokens, cacheMode: "superseded" };
+          continue;
+        }
         if (body) {
           const scores = extractSalienceArray(body, chunks.length);
           if (scores) this.applySalienceScores(scores, snapshotVersion);
@@ -793,6 +905,9 @@ export class WardenS1SessionTracker {
           this._needsRecheckpoint = false;
         }
         this._lastPrewarmedVersion = Math.max(this._lastPrewarmedVersion, snapshotVersion);
+        if (this._prefixText === state) {
+          this._lastPrewarmedPrefix = state;
+        }
         this._lastPrewarmError = undefined;
 
         const s1 = body?.s1 && typeof body.s1 === "object" ? (body.s1 as Record<string, unknown>) : undefined;
@@ -814,15 +929,71 @@ export class WardenS1SessionTracker {
           ...(boundaryHealed !== undefined ? { boundaryHealed } : {}),
         };
       } catch (error) {
+        if (bgAbort?.signal.aborted && !bgTimedOut && !signal?.aborted) {
+          lastResult = { ok: true, skipped: true, prefixTokens };
+          continue;
+        }
         const message = safeErrorMessage(error);
         this._lastPrewarmError = message;
         lastResult = { ok: false, prefixTokens, error: message };
         break;
+      } finally {
+        if (bgTimer !== undefined) clearTimeout(bgTimer);
+        if (bgAbort !== null && this._bgPrewarmAbort === bgAbort) {
+          this._bgPrewarmAbort = null;
+        }
       }
     }
 
     return lastResult;
   }
+}
+
+function formatCompactJson(value: unknown): string {
+  // Match Warden-S1's Stage 3.5 training serializer (`json.dumps(..., separators=(", ", ": "))`) for standalone rule checks.
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => formatCompactJson(item === undefined ? null : item)).join(", ")}]`;
+  const entries: string[] = [];
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v === undefined) continue;
+    entries.push(`${JSON.stringify(k)}: ${formatCompactJson(v)}`);
+  }
+  return `{${entries.join(", ")}}`;
+}
+
+function serializeStandaloneState(state: unknown): string {
+  if (typeof state === "string") return redact(state);
+  if (state !== null && typeof state === "object" && !Array.isArray(state)) {
+    const parts: string[] = [];
+    for (const [key, value] of Object.entries(state as Record<string, unknown>)) {
+      const body = typeof value === "string" ? redact(value) : redact(formatCompactJson(value));
+      parts.push(`## ${key}\n${body}`);
+    }
+    return parts.join("\n\n");
+  }
+  return redact(formatCompactJson(state));
+}
+
+export function isStandaloneRulesRequest(state: unknown, questions: Questions): boolean {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return false;
+  const rec = state as Record<string, unknown>;
+  const hasCodeTarget = typeof rec.path === "string" && (typeof rec.content === "string" || Array.isArray(rec.edits));
+  const hasDiffTarget = typeof rec.diff === "string" && typeof rec.task === "string";
+  if (!hasCodeTarget && !hasDiffTarget) return false;
+  const entries = Object.entries(questions);
+  if (entries.length === 0) return false;
+  let hasRuleChoice = false;
+  for (const [qid, q] of entries) {
+    if (q.type !== "choice") return false;
+    if (qid === "which_edit") continue;
+    if (qid !== "rules" && !qid.startsWith("rule_") && !qid.startsWith("turn_rule_")) return false;
+    const crit = (q as { criteria?: unknown }).criteria;
+    if (!crit || typeof crit !== "object" || Array.isArray(crit)) return false;
+    const critObj = crit as Record<string, unknown>;
+    if (!("violation" in critObj) || !("compliant" in critObj)) return false;
+    hasRuleChoice = true;
+  }
+  return hasRuleChoice;
 }
 
 function serializeCandidateState(state: unknown): string {
@@ -1108,41 +1279,53 @@ export function createWardenS1Judge(options: WardenS1JudgeOptions): WardenS1Judg
       }
 
       const validated = prepareEvaluationRequest(request, { maxInputBytes, limits });
+      const standaloneRules = isStandaloneRulesRequest(validated.state, validated.questions);
 
-      if (tracker.totalTokens > tracker.maxPrefixTokens) {
+      if (!standaloneRules && tracker.totalTokens > tracker.maxPrefixTokens) {
         await tracker.compactIfNeeded(callOptions.signal);
       }
 
       const snapshotVersion = tracker.prewarmVersion;
-      const historyChunks = [...tracker.chunks];
-      const historyDescriptors = tracker.describeChunks();
-      const prefixText = tracker.prefixText;
-      const prefixTokens = tracker.totalTokens;
-
-      const candidateBody = serializeCandidateState(validated.state);
-      const candidateBlock = `<turn index="current" role="candidate">\n${candidateBody}\n</turn>`;
-      const composedState = prefixText.length > 0 ? `${prefixText}\n\n${candidateBlock}` : candidateBlock;
-      const candidateStart = prefixText.length > 0 ? prefixText.length + 2 : 0;
-      const requestChunks: SessionChunkDescriptor[] = [
-        ...historyDescriptors,
-        describeChunk({
-          index: historyDescriptors.length,
-          turnIndex: -1,
-          role: "candidate",
-          label: "Current candidate",
-          charStart: candidateStart,
-          charEnd: composedState.length,
-        }),
-      ];
+      const snapshotCompaction = tracker.compactionCount;
+      const historyChunks = standaloneRules ? [] : [...tracker.chunks];
+      const historyDescriptors = standaloneRules ? [] : tracker.describeChunks();
+      const prefixText = standaloneRules ? "" : tracker.prefixText;
+      const prefixTokens = standaloneRules ? 0 : tracker.totalTokens;
 
       const sentModel = validated.model ?? endpoint.modelId;
-      const wireBody = JSON.stringify({
-        model: sentModel,
-        state: composedState,
-        chunks: requestChunks,
-        questions: validated.questions,
-        ...(historyDescriptors.length > 0 ? { ephemeral_last_chunk: true } : {}),
-      });
+      let wireBody: string;
+      if (standaloneRules) {
+        // Standalone rules checks were calibrated without session-turn wrappers; prepending long transcripts both slows probes ~10x and collapses violation probabilities.
+        wireBody = JSON.stringify({
+          model: sentModel,
+          state: serializeStandaloneState(validated.state),
+          questions: validated.questions,
+          stateless: true,
+        });
+      } else {
+        const candidateBody = serializeCandidateState(validated.state);
+        const candidateBlock = `<turn index="current" role="candidate">\n${candidateBody}\n</turn>`;
+        const composedState = prefixText.length > 0 ? `${prefixText}\n\n${candidateBlock}` : candidateBlock;
+        const candidateStart = prefixText.length > 0 ? prefixText.length + 2 : 0;
+        const requestChunks: SessionChunkDescriptor[] = [
+          ...historyDescriptors,
+          describeChunk({
+            index: historyDescriptors.length,
+            turnIndex: -1,
+            role: "candidate",
+            label: "Current candidate",
+            charStart: candidateStart,
+            charEnd: composedState.length,
+          }),
+        ];
+        wireBody = JSON.stringify({
+          model: sentModel,
+          state: composedState,
+          chunks: requestChunks,
+          questions: validated.questions,
+          ...(historyDescriptors.length > 0 ? { ephemeral_last_chunk: true } : {}),
+        });
+      }
 
       const wireBytes = Buffer.byteLength(wireBody, "utf8");
       if (wireBytes > maxInputBytes) {
@@ -1154,6 +1337,7 @@ export function createWardenS1Judge(options: WardenS1JudgeOptions): WardenS1Judg
 
       usage.requestsStarted += 1;
       const startedAt = performance.now();
+      const endEvaluation = standaloneRules ? undefined : tracker.beginEvaluation();
 
       let response: Response;
       try {
@@ -1162,7 +1346,7 @@ export function createWardenS1Judge(options: WardenS1JudgeOptions): WardenS1Judg
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${endpoint.token}`,
-            "X-Warden-Session-Id": tracker.sessionId,
+            "X-Warden-Session-Id": standaloneRules ? `${tracker.sessionId}:rules` : tracker.sessionId,
           },
           body: wireBody,
           ...(callOptions.signal ? { signal: callOptions.signal } : {}),
@@ -1178,6 +1362,8 @@ export function createWardenS1Judge(options: WardenS1JudgeOptions): WardenS1Judg
         }
         usage.requestsFailed += 1;
         throw new TypeSafeIntegrationError("connection", "Could not connect to local Warden-S1 daemon.");
+      } finally {
+        endEvaluation?.();
       }
 
       if (!response.ok) {
@@ -1209,6 +1395,10 @@ export function createWardenS1Judge(options: WardenS1JudgeOptions): WardenS1Judg
         throw error;
       }
 
+      if (!standaloneRules && historyDescriptors.length > 0) {
+        tracker.markPrefixWarmed(snapshotVersion, prefixText, snapshotCompaction);
+      }
+
       const rawNoul: Record<string, number> = {};
       const abstentions: Record<string, string> = {};
       const processedAnswers: Record<string, Record<string, unknown>> = {};
@@ -1228,9 +1418,11 @@ export function createWardenS1Judge(options: WardenS1JudgeOptions): WardenS1Judg
         }
       }
 
-      const salienceScores = extractSalienceArray(body, historyChunks.length);
-      if (salienceScores) {
-        tracker.applySalienceScores(salienceScores, snapshotVersion);
+      if (!standaloneRules && historyChunks.length > 0) {
+        const salienceScores = extractSalienceArray(body, historyChunks.length);
+        if (salienceScores) {
+          tracker.applySalienceScores(salienceScores, snapshotVersion);
+        }
       }
 
       const questionIds = Object.keys(validated.questions);
