@@ -829,27 +829,6 @@ export class WardenS1SessionTracker {
         break;
       }
 
-      let endpoint: WardenS1Endpoint | null | undefined;
-      try {
-        endpoint = await this.resolveEndpoint(signal);
-      } catch (error) {
-        const message = safeErrorMessage(error);
-        this._lastPrewarmError = message;
-        lastResult = { ok: false, prefixTokens: this._totalTokens, error: message };
-        break;
-      }
-
-      if (!endpoint) {
-        lastResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
-        break;
-      }
-
-      const snapshotVersion = this._prewarmVersion;
-      const snapshotCompaction = this._compactionCount;
-      const recheckpoint = this._needsRecheckpoint;
-      const state = this._prefixText;
-      const chunks = this.describeChunks();
-      const prefixTokens = this._totalTokens;
       let bgAbort: AbortController | null = null;
       let bgTimer: ReturnType<typeof setTimeout> | undefined;
       let bgTimedOut = false;
@@ -857,7 +836,7 @@ export class WardenS1SessionTracker {
       if (isBackground && !signal) {
         bgAbort = new AbortController();
         this._bgPrewarmAbort = bgAbort;
-        this._bgPrewarmVersion = snapshotVersion;
+        this._bgPrewarmVersion = this._prewarmVersion;
         reqSignal = bgAbort.signal;
         if (this.prewarmTimeoutMs > 0) {
           bgTimer = setTimeout(() => {
@@ -869,6 +848,41 @@ export class WardenS1SessionTracker {
       }
 
       try {
+        let endpoint: WardenS1Endpoint | null | undefined;
+        try {
+          endpoint = await this.resolveEndpoint(reqSignal);
+        } catch (error) {
+          if (bgAbort?.signal.aborted && !bgTimedOut && !signal?.aborted) {
+            lastResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
+            continue;
+          }
+          const message = safeErrorMessage(error);
+          this._lastPrewarmError = message;
+          lastResult = { ok: false, prefixTokens: this._totalTokens, error: message };
+          break;
+        }
+
+        // Re-check gating after awaiting endpoint resolution so a disable, reset, or foreground evaluate never races a stale fetch.
+        if (!endpoint || !this.prewarmEnabled || this._chunks.length === 0 || this.isPrefixWarmed()) {
+          lastResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
+          break;
+        }
+        if (isBackground && (this._activeEvalCount > 0 || (bgAbort?.signal.aborted && !bgTimedOut))) {
+          lastResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
+          if (this._activeEvalCount > 0) break;
+          continue;
+        }
+
+        const snapshotVersion = this._prewarmVersion;
+        const snapshotCompaction = this._compactionCount;
+        const recheckpoint = this._needsRecheckpoint;
+        const state = this._prefixText;
+        const chunks = this.describeChunks();
+        const prefixTokens = this._totalTokens;
+        if (bgAbort !== null) {
+          this._bgPrewarmVersion = snapshotVersion;
+        }
+
         this._prewarmCount += 1;
         const response = await this.fetchImpl(`${trimTrailingSlash(endpoint.url)}/v1/prewarm`, {
           method: "POST",
@@ -930,12 +944,12 @@ export class WardenS1SessionTracker {
         };
       } catch (error) {
         if (bgAbort?.signal.aborted && !bgTimedOut && !signal?.aborted) {
-          lastResult = { ok: true, skipped: true, prefixTokens };
+          lastResult = { ok: true, skipped: true, prefixTokens: this._totalTokens };
           continue;
         }
         const message = safeErrorMessage(error);
         this._lastPrewarmError = message;
-        lastResult = { ok: false, prefixTokens, error: message };
+        lastResult = { ok: false, prefixTokens: this._totalTokens, error: message };
         break;
       } finally {
         if (bgTimer !== undefined) clearTimeout(bgTimer);

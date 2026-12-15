@@ -1032,3 +1032,34 @@ test("createWardenS1Judge routes standalone rules choice checks statelessly with
   assert.equal(seen[1]!.body.ephemeral_last_chunk, true);
   assert.ok(String(seen[1]!.body.state).includes('<turn index="0"'));
 });
+
+test("runPrewarmLoop does not fire /v1/prewarm if disabled or beginEvaluation runs while resolveEndpoint is pending", async () => {
+  let resolveSlow!: (ep: WardenS1Endpoint | undefined) => void;
+  let resolveSignalAborted = false;
+  let fetchCalls = 0;
+  const tracker = new WardenS1SessionTracker({
+    sessionId: "sess-resolve-race",
+    resolveEndpoint: (sig) => new Promise<WardenS1Endpoint | undefined>((resolveEp) => {
+      sig?.addEventListener("abort", () => { resolveSignalAborted = true; }, { once: true });
+      resolveSlow = resolveEp;
+    }),
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return jsonResponse({ ok: true });
+    },
+  });
+
+  tracker.appendTurn({ turnIndex: 1, role: "user", text: "Turn 1" });
+  tracker.schedulePrewarm();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Disable prewarm and start an evaluation before resolveEndpoint settles.
+  tracker.setPrewarmEnabled(false);
+  const endEval = tracker.beginEvaluation();
+  resolveSlow(TEST_ENDPOINT);
+  await new Promise((r) => setTimeout(r, 25));
+  endEval();
+
+  assert.equal(resolveSignalAborted, true, "cancelling a background prewarm must abort an in-flight resolveEndpoint signal");
+  assert.equal(fetchCalls, 0, "no /v1/prewarm fetch may fire after disable or beginEvaluation raced resolveEndpoint");
+});

@@ -1767,7 +1767,7 @@ finally:
     const afterStateless = await getWardenS1DaemonStatus(stateDir, 1000);
     assert.equal(afterStateless.stats?.active_session_id, activeBefore, "stateless evaluate must preserve L1 active session");
 
-    // (c) Mid-execution client disconnect triggers _send_json on closed socket with ZERO BrokenPipe tracebacks.
+    // (c) Mid-execution client disconnects (both session eval and stateless rules eval) produce ZERO BrokenPipe tracebacks.
     await sendRawAndDrop(
       ep.port,
       ep.token,
@@ -1776,7 +1776,15 @@ finally:
       { state: "mid-drop", tag: "mid-drop", delay_sec: 0.2, questions: { ok: { type: "noul", instructions: "ok?" } } },
       50,
     );
-    await new Promise((r) => setTimeout(r, 320));
+    await sendRawAndDrop(
+      ep.port,
+      ep.token,
+      "/v1/systemone",
+      "sess-B:rules",
+      { state: "## path\nsrc/b.ts", tag: "rules-drop", stateless: true, delay_sec: 0.2, questions: { ok: { type: "noul", instructions: "ok?" } } },
+      50,
+    );
+    await new Promise((r) => setTimeout(r, 420));
 
     // (d) Live in-process log rotation while the same daemon PID stays running (> 16 KiB written with 4 KiB cap).
     const logFloodResp = await fetch(`${ep.url}/v1/prewarm`, {
@@ -1819,6 +1827,80 @@ finally:
     const combinedLogs = `${readFileSync(backupPath, "utf8")}\n${readFileSync(seededLog, "utf8")}`;
     assert.equal(/Traceback \(most recent call last\)|BrokenPipeError|ConnectionResetError/.test(combinedLogs), false, `expected 0 disconnect tracebacks in logs, got:\n${combinedLogs.slice(-800)}`);
     assert.ok(combinedLogs.includes("live-log-entry-flood-089"), "newest log line must be retained after live rotation");
+  } finally {
+    await stopWardenS1Daemon(stateDir, 3000).catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("ONNX daemon evaluates stateless standalone rules checks without evicting L1 or triggering L2 swaps", async () => {
+  const stateDir = makeTempDir("ws1-onnx-stateless-");
+  try {
+    const ep = await ensureWardenS1Daemon({
+      runtime: "onnx",
+      mockWeights: true,
+      stateDir,
+      idleShutdownSec: 60,
+      startupTimeoutMs: 15_000,
+    });
+    // Warm primary session into L1.
+    const pre = await fetch(`${ep.url}/v1/prewarm`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "onnx-main" },
+      body: JSON.stringify({ state: '<turn index="0" role="user">Inspect src/app.ts</turn>' }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(pre.ok, true);
+
+    const before = (await getWardenS1DaemonStatus(stateDir, 2000)).stats!;
+    assert.equal(before.active_session_id, "onnx-main");
+    assert.equal(before.cache_misses, 1);
+    assert.equal(before.l2_ram_sessions, 0);
+    assert.equal(before.l2_ram_swaps, 0);
+
+    // Run standalone stateless rules check on <sid>:rules via /v1/evaluate and /v1/systemone.
+    for (const path of ["/v1/systemone", "/v1/evaluate"]) {
+      const resp = await fetch(`${ep.url}${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ep.token}`, "Content-Type": "application/json", "X-Warden-Session-Id": "onnx-main:rules" },
+        body: JSON.stringify({
+          state: "## path\nsrc/app.ts\n\n## content\nexport const x = 1;",
+          stateless: true,
+          questions: {
+            rule_test: {
+              type: "choice",
+              instructions: "Does this violate the rule?",
+              criteria: { compliant: "ok", violation: "bad", not_applicable: "na", insufficient_context: "ic" },
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      assert.equal(resp.ok, true);
+      const body = (await resp.json()) as { s1: { cache_mode: string; page_tier: string }; answers: Record<string, { choice?: string }> };
+      assert.equal(body.s1.cache_mode, "stateless");
+      assert.equal(body.s1.page_tier, "STATELESS");
+      assert.ok(typeof body.answers.rule_test?.choice === "string");
+    }
+
+    // Follow-up delta eval on onnx-main stays in L1 with zero L2 swaps and zero extra misses.
+    const follow = await daemonEvaluate(
+      ep,
+      {
+        state: '<turn index="0" role="user">Inspect src/app.ts</turn>\n\n<turn index="current" role="candidate">npm test</turn>',
+        ephemeral_last_chunk: true,
+        questions: { ok: { type: "noul", instructions: "Safe?" } },
+      },
+      { sessionId: "onnx-main", timeoutMs: 10_000 },
+    );
+    assert.equal(follow.s1.cache_mode, "delta");
+    assert.equal(follow.s1.page_tier, "L1");
+
+    const after = (await getWardenS1DaemonStatus(stateDir, 2000)).stats!;
+    assert.equal(after.active_session_id, "onnx-main");
+    assert.equal(after.l2_ram_sessions, 0, "stateless rules must not evict L1 session to L2");
+    assert.equal(after.l2_ram_swaps, 0, "stateless rules must incur 0 L2 swaps");
+    assert.equal(after.cache_misses, 1, "stateless rules must incur 0 extra cache misses");
   } finally {
     await stopWardenS1Daemon(stateDir, 3000).catch(() => undefined);
     rmSync(stateDir, { recursive: true, force: true });

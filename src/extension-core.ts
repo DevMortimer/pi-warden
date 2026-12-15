@@ -687,11 +687,13 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   let s1Connection: WardenS1Connection | undefined;
   let s1Judge: TypeSafe | undefined;
   let s1Turn = 0;
+  let s1SessionActive = false;
   const s1Wire = {
     resolveEndpoint: async (signal?: AbortSignal) => s1Connection ? s1Connection.resolveEndpoint(signal) : undefined,
     fetchImpl: (input: string | URL | Request, init?: RequestInit) => (s1Connection?.fetchImpl ?? globalThis.fetch)(input, init),
   };
-  let s1Tracker = new WardenS1SessionTracker({ sessionId: String(process.pid), ...s1Wire });
+  const s1PrewarmActive = () => s1SessionActive && Boolean(s1Connection) && !cooldown.active();
+  let s1Tracker = new WardenS1SessionTracker({ sessionId: String(process.pid), prewarmEnabled: s1PrewarmActive, ...s1Wire });
   let modelDownload: { line: string; done: Promise<DownloadResult> } | undefined;
   /** The last painted session, so a download that outlives a hook can still move the status line. */
   let painted: { ctx: ExtensionContext | ExtensionCommandContext; config: WardenConfig } | undefined;
@@ -1110,13 +1112,20 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   let autoDownloadAttemptedKey: string | undefined;
   /** The local model for a config that asks for one. Reading it starts its daemon when it can judge, and its download when the user switched that on. */
   const localModelFor = (config: WardenConfig): LocalWardenS1 | undefined => {
-    if (!isLocalBackendMode(config.typesafeBackend)) return undefined;
+    if (!isLocalBackendMode(config.typesafeBackend)) {
+      s1Tracker.setPrewarmEnabled(false);
+      return undefined;
+    }
     const key = JSON.stringify(config.localModel);
-    if (localModel?.key === key && localModel.value.ready) return localModel.value;
+    if (localModel?.key === key && localModel.value.ready) {
+      s1Tracker.setPrewarmEnabled(config.enabled ? s1PrewarmActive : false);
+      return localModel.value;
+    }
     const value = resolveLocalWardenS1(config.localModel, { dirs, refreshProbe: true });
     localModel = { key, value };
     s1Judge = undefined;
     s1Connection = value.ready ? connectWardenS1(value.daemon) : undefined;
+    s1Tracker.setPrewarmEnabled(config.enabled && value.ready ? s1PrewarmActive : false);
     s1Connection?.warm();
     if (!value.ready && config.localModel.autoDownload && autoDownloadAttemptedKey !== key) {
       autoDownloadAttemptedKey = key;
@@ -1244,7 +1253,12 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     // Absent, exactly as with no judge configured, so no guard needs to know a cooldown exists.
     if (cooldown.active()) { stats.cooldownSkips++; return undefined; }
     if (localModelFor(config)?.ready) {
-      return s1Judge ??= watched(createWardenS1Judge({ sessionTracker: s1Tracker, ...s1Wire }));
+      return s1Judge ??= watched(createWardenS1Judge({ sessionTracker: s1Tracker, ...s1Wire }), () => {
+        if (!s1SessionActive) {
+          s1SessionActive = true;
+          s1Tracker.setPrewarmEnabled(s1PrewarmActive);
+        }
+      });
     }
     if (client) return client;
     const backend = config.typesafeBackend;
@@ -1267,10 +1281,11 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   // The observer shares the watched client but never sends cooldown notices of its own.
   const quietSignals = new WeakSet<AbortSignal>();
   /** Every guard reaches the backend through `evaluate`, so this one seam sees each failure and each success. */
-  const watched = (typesafe: TypeSafe): TypeSafe => new Proxy(typesafe, {
+  const watched = (typesafe: TypeSafe, onBeforeEvaluate?: () => void): TypeSafe => new Proxy(typesafe, {
     get(target, prop, receiver) {
       if (prop !== "evaluate") return Reflect.get(target, prop, receiver);
       return async (...args: Parameters<TypeSafe["evaluate"]>) => {
+        onBeforeEvaluate?.();
         try {
           const result = await target.evaluate(...args);
           const event = cooldown.success();
@@ -1282,6 +1297,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
             // The model may have been removed, or its daemon stopped, by another session: the next check reads it again.
             if (s1Judge) { localModel = undefined; autoDownloadAttemptedKey = undefined; }
             const event = cooldown.failure(kind, judgeConfig?.judge ?? defaultConfig().judge);
+            if (cooldown.active()) s1Tracker.cancelPendingPrewarm();
             if (!args[1]?.signal || !quietSignals.has(args[1].signal)) tellCooldown(event);
           }
           throw err;
@@ -1764,8 +1780,11 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     regretCandidates = [];
     const sessionId = typeof ctx.sessionManager.getSessionId === "function" ? ctx.sessionManager.getSessionId() : String(process.pid);
     activeSessionId = sessionId;
-    // Each Pi session is its own slot in the shared daemon.
-    s1Tracker = new WardenS1SessionTracker({ sessionId, ...s1Wire });
+    // Each Pi session is its own slot in the shared daemon; prewarming stays off until the session actually invokes local judgments.
+    s1SessionActive = false;
+    s1Judge = undefined;
+    s1Tracker.cancelPendingPrewarm();
+    s1Tracker = new WardenS1SessionTracker({ sessionId, prewarmEnabled: s1PrewarmActive, ...s1Wire });
     trialArm = "live";
     // A save the session that just ended queued can still land; it must be on disk before this one writes the same file.
     await holdLogWrite;
@@ -2392,7 +2411,10 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
 
   pi.on("tool_call", async (event, ctx) => {
     const config = configFor(ctx);
-    if (!config.enabled) return;
+    if (!config.enabled) {
+      s1Tracker.setPrewarmEnabled(false);
+      return;
+    }
     const cmdView = commandOf(event.toolName, event.input as Record<string, unknown>);
     const mutatesWorkingTree = event.toolName === "write" || event.toolName === "edit"
       || (cmdView !== undefined && (!cmdView.shell || !isReadOnlyCommand(cmdView.command)));
@@ -2942,7 +2964,10 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const config = configFor(ctx);
     // Before any guard's early return: an edit to either config file is named whatever mode the session runs in.
     reportConfigChanges(ctx, config);
-    if (!config.enabled) return;
+    if (!config.enabled) {
+      s1Tracker.setPrewarmEnabled(false);
+      return;
+    }
     // High-confidence credential values are masked before any other rewrite, so neither the model nor a stored copy
     // sees them. Detection below still reads the original text, so the banner names what was masked. Masking is local
     // and sends nothing, so it runs with the security guard off; only the user's `security.maskOutput` stops it.
@@ -3570,7 +3595,10 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const config = configFor(ctx);
     reportConfigChanges(ctx, config);
     // The run is over, so a notice that no turn delivered is dropped rather than held open.
-    if (!config.enabled) return;
+    if (!config.enabled) {
+      s1Tracker.setPrewarmEnabled(false);
+      return;
+    }
     // A steer hold whose reply has arrived (or any headless hold at run end), on a run that neither released nor replaced it, went nowhere.
     noteOutcomes(config, holds.runEnded(Date.now(), { headless: !liveUi(ctx) }));
     const autonomousParts: string[] = [];
