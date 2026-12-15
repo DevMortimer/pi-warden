@@ -8,6 +8,13 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.2
+
+### Fixed
+
+- Blast-radius escalation and violation aggregation now honor `action.floor: "evidence"` when a judge answers: unconfirmed built-in pattern hits (`violation_<i> <= action.escalationThreshold`) and ephemeral or session-scratch `rm` cleanups (`rm-temp-subtree`, `rm-session-scratch`) no longer override low `irreversible` scores into false holds, built-in pattern escalation caps at `"confirm"` instead of fabricating `"A deny rule matched"` blocks (`"deny"` remains reserved for explicit user `deny` rules), and `/warden test` sets `floor: "level"` so its synthetic demo always shows a hold. (#242)
+- `holds.db` writes `hold_tasks` rows only when `held = 1` (redacted and capped at 4,096 characters), adds composite indexes on `holds(held, tool, timestamp)` and `holds(project_root, held, timestamp)`, cleans legacy unheld `hold_tasks` rows and bounds non-regretted `held = 0` rows without running a blocking startup `VACUUM`, prunes `holds/*.jsonl` files older than 90 days (or past 5,000 files) in a throttled background sweep, and unifies `rulesLogPath` and `loopsPath` across linked git worktrees via `canonicalProjectRoot` with backwards-compatible legacy log reads. (#244)
+
 ## 2.21.1
 
 ### Fixed
