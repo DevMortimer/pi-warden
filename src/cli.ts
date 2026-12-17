@@ -32,6 +32,18 @@ const USAGE = "Usage: pi-warden hook <claude|codex> <event> | init <claude|codex
 
 /** Claude Code cancels a slower hook and discards its output, so this leaves room to print what the hook found. */
 const HOOK_DEADLINE_MS = 8000;
+const MIN_TEST_HOOK_DEADLINE_MS = 1000;
+const MAX_TEST_HOOK_DEADLINE_MS = 30_000;
+
+/** Bounded override for test runs under CPU contention; production defaults to `HOOK_DEADLINE_MS`. */
+function resolveHookDeadlineMs(): number {
+  const raw = process.env.PI_WARDEN_TEST_HOOK_DEADLINE_MS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return HOOK_DEADLINE_MS;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= MIN_TEST_HOOK_DEADLINE_MS && parsed <= MAX_TEST_HOOK_DEADLINE_MS
+    ? parsed
+    : HOOK_DEADLINE_MS;
+}
 
 /** The events each host's installer registers; any other event is not implemented. */
 const HOOK_EVENTS: Record<HostName, readonly string[]> = {
@@ -48,8 +60,9 @@ async function main(): Promise<void> {
     }
     if (command === "hook") {
       const controller = new AbortController();
-      const deadline = Date.now() + HOOK_DEADLINE_MS;
-      const timer = setTimeout(() => controller.abort(), HOOK_DEADLINE_MS);
+      const deadlineMs = resolveHookDeadlineMs();
+      const deadline = Date.now() + deadlineMs;
+      const timer = setTimeout(() => controller.abort(), deadlineMs);
       try {
         if ((agent !== "claude" && agent !== "codex") || !event || !HOOK_EVENTS[agent].includes(event) || process.argv.length !== 5) {
           process.stderr.write("pi-warden: unsupported hook; only Claude rules, Codex apply_patch rules, and the done-check, the stuck-check and the call-waste notes on both are implemented.\n");

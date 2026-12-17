@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -9,8 +10,46 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const SRC_ROOT = fileURLToPath(new URL("../src", import.meta.url));
+const DIST_ROOT = fileURLToPath(new URL("../dist", import.meta.url));
+const SRC_CLI = join(SRC_ROOT, "cli.ts");
+const DIST_CLI = join(DIST_ROOT, "cli.js");
 const TSX = import.meta.resolve("tsx");
+
+/**
+ * Run compiled `dist/cli.js` when every `src/*.ts` build output is present and up to date, avoiding nested `tsx`
+ * startup across CLI and forked engine processes; fall back to `src/cli.ts` before a build or after edits.
+ */
+function hasFreshDistCli(srcRoot: string, distRoot: string): boolean {
+  if (!existsSync(join(distRoot, "cli.js"))) return false;
+  const walk = (dir: string, relPrefix: string): boolean => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const srcPath = join(dir, entry.name);
+      const rel = relPrefix ? join(relPrefix, entry.name) : entry.name;
+      if (entry.isDirectory()) {
+        if (!walk(srcPath, rel)) return false;
+        continue;
+      }
+      if (!entry.name.endsWith(".ts") || entry.name.endsWith(".d.ts")) continue;
+      const distPath = join(distRoot, `${rel.slice(0, -3)}.js`);
+      try {
+        if (statSync(srcPath).mtimeMs > statSync(distPath).mtimeMs) return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
+      }
+    }
+    return true;
+  };
+  return walk(srcRoot, "");
+}
+
+const USE_COMPILED_CLI = hasFreshDistCli(SRC_ROOT, DIST_ROOT);
+const CLI = USE_COMPILED_CLI ? DIST_CLI : SRC_CLI;
+/** Give non-deadline CLI tests startup headroom under CPU contention without raising the 8000ms production default. */
+const TEST_HOOK_DEADLINE_MS = "20000";
+/** Opt explicit deadline tests back into the unmodified 8000ms production default. */
+const REAL_DEADLINE: NodeJS.ProcessEnv = { PI_WARDEN_TEST_HOOK_DEADLINE_MS: undefined };
 
 async function fixture(): Promise<{ root: string; project: string; agent: string; settings: string }> {
   // macOS hands out /var, a symlink to /private/var; the CLI reports the resolved cwd, so the fixture must too.
@@ -31,13 +70,24 @@ async function receiptPath(fx: Awaited<ReturnType<typeof fixture>>): Promise<str
 async function cli(fx: Awaited<ReturnType<typeof fixture>>, args: string[], input = "{}", env: NodeJS.ProcessEnv = {}, entry = CLI): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const preload = new URL("./fixtures/claude-transport.ts", import.meta.url).href;
+    const useTsx = !USE_COMPILED_CLI || entry.endsWith(".ts");
+    const loader = useTsx ? ["--import", TSX] : [];
     const transport = env.CLAUDE_TEST_REAL_FETCH === "1" ? [] : ["--import", preload];
-    const child = spawn(process.execPath, ["--import", TSX, ...transport, entry, ...args], {
-      cwd: fx.project, env: { ...process.env, PI_CODING_AGENT_DIR: fx.agent, ...env }, stdio: ["pipe", "pipe", "pipe"],
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PI_CODING_AGENT_DIR: fx.agent,
+      PI_WARDEN_TEST_HOOK_DEADLINE_MS: TEST_HOOK_DEADLINE_MS,
+      ...env,
+    };
+    if (childEnv.PI_WARDEN_TEST_HOOK_DEADLINE_MS === undefined) delete childEnv.PI_WARDEN_TEST_HOOK_DEADLINE_MS;
+    const deadlineOverride = Number(childEnv.PI_WARDEN_TEST_HOOK_DEADLINE_MS);
+    const killMs = Number.isFinite(deadlineOverride) && deadlineOverride > 8000 && deadlineOverride <= 30_000 ? deadlineOverride + 7_000 : 15_000;
+    const child = spawn(process.execPath, [...loader, ...transport, entry, ...args], {
+      cwd: fx.project, env: childEnv, stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, 15_000);
+    const timer = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, killMs);
     child.stdout.on("data", chunk => { stdout += String(chunk); });
     child.stderr.on("data", chunk => { stderr += String(chunk); });
     child.once("error", reject);
@@ -248,7 +298,7 @@ test("a Claude Write hook fails open on a stalled HTTP body before the whole hoo
     const env = await judgeProject(fx, { timeoutMs: 150, typesafeBackend: { label: "local stalled judge", host: `http://127.0.0.1:${port}`, keyEnv: "CLAUDE_TEST_JUDGE_KEY", defaultModel: "jev-test" } });
     const file = join(fx.project, "a.ts");
     await writeFile(file, "BAD");
-    const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, CLAUDE_TEST_REAL_FETCH: "1" });
+    const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, ...REAL_DEADLINE, CLAUDE_TEST_REAL_FETCH: "1" });
     assert.equal(result.code, 0, result.stderr);
     const output = JSON.parse(result.stdout || "{}");
     assert.match(output.hookSpecificOutput?.additionalContext ?? "", /rules judgment failed; this call continues/);
@@ -295,7 +345,7 @@ test("the hook exits zero within its own deadline even when stdin never ends", a
     const file = join(fx.project, "a.ts");
     await writeFile(file, "BAD");
     const start = Date.now();
-    const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, CLAUDE_TEST_KEEP_STDIN: "1" });
+    const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, ...REAL_DEADLINE, CLAUDE_TEST_KEEP_STDIN: "1" });
     assert.equal(result.code, 0, "the hook must finish itself rather than needing the test's SIGKILL");
     assert.ok(Date.now() - start < 11_000);
     assert.match(result.stderr, /pi-warden/);
@@ -312,7 +362,7 @@ test("the whole hook deadline also stops a transport that ignores cancellation",
     const file = join(fx.project, "a.ts");
     await writeFile(file, "BAD");
     const start = Date.now();
-    const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, CLAUDE_TEST_HANG: "ignore" });
+    const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, ...REAL_DEADLINE, CLAUDE_TEST_HANG: "ignore" });
     assert.equal(result.code, 0, "the test must not have to kill the hook");
     assert.ok(Date.now() - start < 11_000);
     assert.match(result.stderr, /pi-warden/);
@@ -639,7 +689,7 @@ test("a synchronous SDK auth-state FIFO cannot outlive the whole hook deadline",
     const file = join(fx.project, "a.ts");
     await writeFile(file, "BAD");
     const start = Date.now();
-    const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, CLAUDE_TEST_AUTH_FIFO: "1" });
+    const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, ...REAL_DEADLINE, CLAUDE_TEST_AUTH_FIFO: "1" });
     assert.equal(result.code, 0);
     assert.ok(Date.now() - start < 11_000);
     assert.match(result.stderr, /deadline/);
@@ -1205,7 +1255,7 @@ test("a stuck judgment that stalls past the hook deadline does not hold the call
     const error = (n: number) => ({ error: `Exit code 1\nnot ok ${n} - parses dates\nℹ fail 1\n` });
     for (const n of [1, 2]) await bashRun(fx, stalled, `npm test -- --grep t${n}`, `bash-${n}`, error(n));
     const start = Date.now();
-    const third = await cli(fx, ["hook", "claude", "PostToolUseFailure"], bashPayload(fx, "npm test -- --grep t3", "bash-3", error(3)), stalled);
+    const third = await cli(fx, ["hook", "claude", "PostToolUseFailure"], bashPayload(fx, "npm test -- --grep t3", "bash-3", error(3)), { ...stalled, ...REAL_DEADLINE });
     assert.equal(third.code, 0, third.stderr);
     assert.ok(Date.now() - start < 8000, "the hook answers inside its own eight seconds");
     assert.equal(third.stdout.trim(), "{}", "the notice it could not get in time is dropped, not invented");
@@ -1433,5 +1483,47 @@ test("two hooks finishing the same poll pattern at once give one note between th
     assert.ok(results.every(result => result.code === 0), results.map(result => result.stderr).join("\n"));
     assert.equal(results.filter(result => JSON.parse(result.stdout || "{}").hookSpecificOutput?.additionalContext).length, 1, "one detector, one note inside waste.every");
     assert.equal((await storedCalls(fx)).length, 3);
+  } finally { await rm(fx.root, { recursive: true, force: true }); }
+});
+
+test("bounded test hook deadline override honors valid values and ignores out-of-range inputs", async () => {
+  const fx = await fixture();
+  try {
+    const env = await judgeProject(fx);
+    const file = join(fx.project, "a.ts");
+    await writeFile(file, "BAD");
+    const boundedStart = Date.now();
+    const aboveMaxStart = Date.now();
+    const [bounded, aboveMax] = await Promise.all([
+      cli(
+        fx,
+        ["hook", "claude", "PostToolUse"],
+        payload(fx, "Write", { file_path: file, content: "BAD" }, "bounded-deadline"),
+        { ...env, CLAUDE_TEST_KEEP_STDIN: "1", PI_WARDEN_TEST_HOOK_DEADLINE_MS: "1000" },
+      ).then(result => ({ result, elapsed: Date.now() - boundedStart })),
+      cli(
+        fx,
+        ["hook", "claude", "PostToolUse"],
+        payload(fx, "Write", { file_path: file, content: "BAD" }, "above-max-deadline"),
+        { ...env, CLAUDE_TEST_KEEP_STDIN: "1", PI_WARDEN_TEST_HOOK_DEADLINE_MS: "999999" },
+      ).then(result => ({ result, elapsed: Date.now() - aboveMaxStart })),
+    ]);
+    assert.equal(bounded.result.code, 0);
+    assert.ok(bounded.elapsed < 5000, "valid bounded override aborts near 1000ms instead of 8000ms");
+    assert.match(bounded.result.stderr, /pi-warden/);
+    assert.equal(aboveMax.result.code, 0);
+    assert.ok(aboveMax.elapsed >= 7000 && aboveMax.elapsed < 11_000, "above-max override falls back to 8000ms");
+    assert.match(aboveMax.result.stderr, /pi-warden/);
+
+    for (const [index, bad] of ["50", "not-a-number"].entries()) {
+      const result = await cli(
+        fx,
+        ["hook", "claude", "PostToolUse"],
+        payload(fx, "Write", { file_path: file, content: "BAD" }, `bad-deadline-${index}`),
+        { ...env, PI_WARDEN_TEST_HOOK_DEADLINE_MS: bad },
+      );
+      assert.equal(result.code, 0, result.stderr);
+      assert.match(JSON.parse(result.stdout || "{}").hookSpecificOutput?.additionalContext ?? "", /No BAD marker/);
+    }
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });

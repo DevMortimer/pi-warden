@@ -8,6 +8,13 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.6
+
+### Fixed
+
+- **Inline environment-prefix coverage and linear-time command scanning in the taint firewall:** Taint source and sink command classifiers (`src/taint.ts`) now match leading POSIX inline environment assignments (`FOO=1`, quoted and chained `NAME=VALUE`) interleaved with `sudo`/`env`/`command` wrappers across shell-read, HTTP-client, and netcat/socat commands using a zero-backtracking scanner (preserving exact host extraction past leading prefixes), and `stripDataText()`/`blankMessageFlags()` (`src/guard.ts`) now track per-command head and subcommand state incrementally so long repeated `NAME=VALUE` prefixes or `git`/`gh` argument lists stay strictly linear-time.
+- **Reliable Claude Code CLI hook tests under CPU contention:** `tests/claude-host.test.ts` now runs compiled `dist/cli.js` without `tsx` startup overhead when build outputs are fresh and uses a bounded test-only hook deadline override (`PI_WARDEN_TEST_HOOK_DEADLINE_MS` in `src/cli.ts`), keeping the `8000` ms production hook deadline and all explicit deadline-abort tests unchanged.
+
 ## 2.21.5
 
 ### Fixed

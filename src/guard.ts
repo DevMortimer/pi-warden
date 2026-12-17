@@ -348,6 +348,7 @@ function splitShell(command: string): string[] {
 // command (sh, eval, bash -c, command substitution) keeps every byte in scope, because the payload is executed.
 
 const WRAPPERS = new Set(["sudo", "nohup", "time", "env", "command", "builtin", "exec", "nice", "timeout", "doas"]);
+const INLINE_ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
 /** Shell keywords a statement can carry before the command it guards (`if cd ~; then …`). */
 const STATEMENT_WORDS = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{", "("]);
 const SHELL_SINKS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "xargs", "su"]);
@@ -402,12 +403,24 @@ function plainRmWords(command: string): string {
   return lines.size ? `${text}\ncd -\n${[...lines].join("\n")}` : text;
 }
 
+function isWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 11 || code === 12;
+}
+
 function headOf(segment: string): string | undefined {
-  const tokens = segment.trim().split(/\s+/);
+  const len = segment.length;
   let index = 0;
-  while (index < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index]!) || WRAPPERS.has(tokens[index]!))) index++;
-  const head = tokens[index];
-  return head ? head.replace(/^.*\//, "") : undefined;
+  while (index < len) {
+    while (index < len && isWhitespaceCode(segment.charCodeAt(index))) index++;
+    if (index >= len) return undefined;
+    let end = index;
+    while (end < len && !isWhitespaceCode(segment.charCodeAt(end))) end++;
+    const token = segment.slice(index, end);
+    index = end;
+    if (INLINE_ASSIGNMENT_WORD.test(token) || WRAPPERS.has(token)) continue;
+    return token.replace(/^.*\//, "");
+  }
+  return undefined;
 }
 
 /**
@@ -530,19 +543,55 @@ const GH_MESSAGE_OBJECTS = new Set(["pr", "issue", "release"]);
 const GH_MESSAGE_VERBS = new Set(["create", "edit", "comment"]);
 const GIT_FLAG_SUBCOMMANDS = new Set(["commit", "tag"]);
 
-/** Whether `flag`, read after `words` of one simple command, takes a message as its value. */
-function isMessageFlag(words: string[], flag: string): boolean {
-  let index = 0;
-  while (index < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index]!) || WRAPPERS.has(words[index]!))) index++;
-  const head = words[index]?.replace(/^.*\//, "");
-  const rest = words.slice(index + 1);
-  if (head === "gh") return GH_MESSAGE_OBJECTS.has(rest[0] ?? "") && GH_MESSAGE_VERBS.has(rest[1] ?? "") && GH_MESSAGE_FLAGS.has(flag);
-  if (head !== "git") return false;
-  // `git -c alias.x=!cmd` runs a shell command, so a config override keeps the whole command in scope.
-  if (rest.some(word => word === "-c" || word.startsWith("--config"))) return false;
-  let sub = 0;
-  while (sub < rest.length && rest[sub]!.startsWith("-")) sub += rest[sub] === "-C" ? 2 : 1;
-  return GIT_FLAG_SUBCOMMANDS.has(rest[sub] ?? "") && sub < rest.length && (flag === "--message" || /^-[a-zA-Z]*m$/.test(flag));
+// Incremental per-command state avoids rescanning prior env assignments or git/gh arguments quadratically per token.
+interface MessageFlagState {
+  head: string | undefined;
+  ghRestCount: number;
+  ghObject: string;
+  ghVerb: string;
+  gitHasConfig: boolean;
+  gitSkipNext: boolean;
+  gitSubcommand: string | undefined;
+}
+
+function emptyMessageFlagState(): MessageFlagState {
+  return { head: undefined, ghRestCount: 0, ghObject: "", ghVerb: "", gitHasConfig: false, gitSkipNext: false, gitSubcommand: undefined };
+}
+
+/** Whether `flag`, read after the tokens already recorded in `state`, takes a message as its value. */
+function acceptsMessageFlag(state: MessageFlagState, flag: string): boolean {
+  if (state.head === "gh") {
+    return state.ghRestCount >= 2 && GH_MESSAGE_OBJECTS.has(state.ghObject) && GH_MESSAGE_VERBS.has(state.ghVerb) && GH_MESSAGE_FLAGS.has(flag);
+  }
+  if (state.head !== "git" || state.gitHasConfig || state.gitSubcommand === undefined) return false;
+  return GIT_FLAG_SUBCOMMANDS.has(state.gitSubcommand) && (flag === "--message" || /^-[a-zA-Z]*m$/.test(flag));
+}
+
+function recordCommandWord(state: MessageFlagState, word: string): void {
+  if (state.head === undefined) {
+    if (INLINE_ASSIGNMENT_WORD.test(word) || WRAPPERS.has(word)) return;
+    state.head = word.replace(/^.*\//, "");
+    return;
+  }
+  if (state.head === "gh") {
+    if (state.ghRestCount === 0) state.ghObject = word;
+    else if (state.ghRestCount === 1) state.ghVerb = word;
+    state.ghRestCount++;
+    return;
+  }
+  if (state.head === "git") {
+    // `git -c alias.x=!cmd` runs a shell command, so a config override keeps the whole command in scope.
+    if (word === "-c" || word.startsWith("--config")) state.gitHasConfig = true;
+    if (state.gitSubcommand === undefined) {
+      if (state.gitSkipNext) {
+        state.gitSkipNext = false;
+      } else if (word.startsWith("-")) {
+        if (word === "-C") state.gitSkipNext = true;
+      } else {
+        state.gitSubcommand = word;
+      }
+    }
+  }
 }
 
 /**
@@ -552,42 +601,68 @@ function isMessageFlag(words: string[], flag: string): boolean {
  * quote is kept, because the shell runs or re-reads it.
  */
 function blankMessageFlags(command: string): string {
+  // Only quoted flag values are blanked, so quote-free commands need no token scan.
+  if (!command.includes("\"") && !command.includes("'")) return command;
   let out = "";
-  let words: string[] = [];
+  let copied = 0;
+  let state = emptyMessageFlagState();
   let word = "";
+  let wordStart = -1;
   let pending = false;
-  const flush = () => {
+  const finishWord = (at: number) => {
+    if (wordStart !== -1) {
+      word += command.slice(wordStart, at);
+      wordStart = -1;
+    }
+  };
+  const flush = (at: number) => {
+    finishWord(at);
     if (!word) return;
-    pending = isMessageFlag(words, word);
-    words.push(word);
+    pending = acceptsMessageFlag(state, word);
+    recordCommandWord(state, word);
     word = "";
   };
   for (let index = 0; index < command.length;) {
-    const char = command[index]!;
-    if (/[\n;&|]/.test(char)) { flush(); words = []; pending = false; out += char; index++; continue; }
-    if (/\s/.test(char)) { flush(); out += char; index++; continue; }
-    if (char === "\\") { word += command.slice(index, index + 2); out += command.slice(index, index + 2); index += 2; continue; }
-    const ansi = char === "$" && command[index + 1] === "'";
-    if (char !== "'" && char !== "\"" && !ansi) { word += char; out += char; index++; continue; }
+    const code = command.charCodeAt(index);
+    if (code === 10 || code === 59 || code === 38 || code === 124) {
+      flush(index);
+      state = emptyMessageFlagState();
+      pending = false;
+      index++;
+      continue;
+    }
+    if (isWhitespaceCode(code)) { flush(index); index++; continue; }
+    if (code === 92) {
+      if (wordStart === -1) wordStart = index;
+      index += 2;
+      continue;
+    }
+    const ansi = code === 36 && command.charCodeAt(index + 1) === 39;
+    if (code !== 39 && code !== 34 && !ansi) {
+      if (wordStart === -1) wordStart = index;
+      index++;
+      continue;
+    }
+    finishWord(index);
     const open = ansi ? index + 1 : index;
     const quote = command[open]!;
     let end = open + 1;
     while (end < command.length && command[end] !== quote) end += quote !== "'" || ansi ? (command[end] === "\\" ? 2 : 1) : 1;
-    if (end >= command.length) return out + command.slice(index);
-    const raw = command.slice(index, end + 1);
+    if (end >= command.length) return copied === 0 ? command : out + command.slice(copied);
     const inner = command.slice(open + 1, end);
-    const flagValue = (word === "" && pending) || (word.endsWith("=") && isMessageFlag(words, word.slice(0, -1)));
+    const flagValue = (word === "" && pending) || (word.endsWith("=") && acceptsMessageFlag(state, word.slice(0, -1)));
     if (flagValue && !SUBSTITUTION.test(inner)) {
-      out += `${quote}[text]${quote}`;
-      word += `${quote}[text]${quote}`;
+      const replacement = `${quote}[text]${quote}`;
+      out += command.slice(copied, index) + replacement;
+      copied = end + 1;
+      word += replacement;
     } else {
-      out += raw;
-      word += raw;
+      word += command.slice(index, end + 1);
     }
     pending = false;
     index = end + 1;
   }
-  return out;
+  return copied === 0 ? command : out + command.slice(copied);
 }
 
 export interface ScannedCommand {
@@ -605,7 +680,7 @@ export function stripDataText(command: string): ScannedCommand {
   let stripped = false;
   // Only a `<<` the shell scan reads as one starts a body: not a here-string `<<<`, nor `<<` in quotes or a comment. A
   // command the scan cannot read keeps every line in scope.
-  const heredocs = scanShell(command)?.heredocs ?? [];
+  const heredocs = command.includes("<<") || command.includes("\\\n") ? (scanShell(command)?.heredocs ?? []) : [];
   let scanned = "";
   let cursor = 0;
   for (const heredoc of heredocs) {
@@ -626,6 +701,8 @@ export function stripDataText(command: string): ScannedCommand {
     stripped = true;
   }
   scanned += command.slice(cursor);
+  // Neither message-flag nor data-command blanking can alter a quote-free command once heredocs are handled.
+  if (!stripped && !scanned.includes("\"") && !scanned.includes("'")) return { text: command, stripped: false };
   const joined = blankMessageFlags(scanned);
   const segments = splitShell(joined);
   // A shell sink anywhere may run text written earlier in the same command (`cat <<EOF > run.sh` then `bash run.sh`), so nothing is treated as data.
@@ -658,6 +735,7 @@ export function stripDataText(command: string): ScannedCommand {
  * returns the command unchanged.
  */
 export function stripShellComments(command: string): string {
+  if (!command.includes("#") && !command.includes("\\\n")) return command;
   return scanShell(command)?.text ?? command;
 }
 
@@ -2366,18 +2444,22 @@ export function writeSinkTargets(command: string): string[] {
   // Redirect targets are scanned on the full command, not per segment: `>|` and `>&` contain `|`/`&` that
   // splitShell would split as pipe/and operators, separating the operator from its target.
   // The shell ends a word at `;`, `&`, `|` and `)`, so `2>/dev/null;` writes /dev/null, not a file named `null;`.
-  for (const match of command.matchAll(REDIRECT_TARGET)) if (match[1]) targets.push(match[1]);
+  if (command.includes(">")) {
+    for (const match of command.matchAll(REDIRECT_TARGET)) if (match[1]) targets.push(match[1]);
+  }
   // tee writes every operand after its flags; an -a flag only appends, which is still a write.
   // Head-anchored (segment head, skipping wrappers) so `grep tee file.log` is not mistaken for a tee invocation.
-  for (const segment of splitShell(command)) {
-    const heads = headOf(segment);
-    if (heads && heads === "tee") {
-      const tokens = segment.trim().split(/\s+/);
-      let i = tokens.indexOf("tee") + 1;
-      while (i < tokens.length && tokens[i]!.startsWith("-")) i++;
-      for (; i < tokens.length; i++) {
-        const t = tokens[i]!.replace(/["']/g, "");
-        if (t) targets.push(t);
+  if (command.includes("tee")) {
+    for (const segment of splitShell(command)) {
+      const heads = headOf(segment);
+      if (heads && heads === "tee") {
+        const tokens = segment.trim().split(/\s+/);
+        let i = tokens.indexOf("tee") + 1;
+        while (i < tokens.length && tokens[i]!.startsWith("-")) i++;
+        for (; i < tokens.length; i++) {
+          const t = tokens[i]!.replace(/["']/g, "");
+          if (t) targets.push(t);
+        }
       }
     }
   }
