@@ -155,22 +155,108 @@ const LOOPBACK_IPV4 = /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 const TEMPLATE_SUFFIX = /\.(?:example|sample|template|dist)$/i;
 const TAINT_SENSITIVE_PATH = /(?:^|[\s/"'=:(~])\.env(?:\.(?!example\b|sample\b|template\b|dist\b)[\w.-]+)?(?=$|[\s"';|&)])|(?:^|[\s"'=:/~])\.?(?:ssh\/[^\s"'|;&)]+|aws\/credentials\b|gnupg\/[^\s"'|;&)]*|netrc\b|npmrc\b|pypirc\b|docker\/config\.json\b|kube\/config\b|(?:[\w.-]+\/)*auth\.json\b)|(?:^|[\s"'=:/~])[\w.-]*credentials[\w.-]*(?=$|[\s"';|&)])|(?:^|[\s"'=:/~])[\w.-]+\.(?:pem|key|p12|pfx|keystore|jks)(?=$|[\s"';|&)])|\bid_(?:rsa|ed25519|ecdsa|dsa)\b/i;
 
-const SHELL_READ_VERB = /(?:^|[;&|(\n]\s*)(?:(?:sudo|env)\s+)*(?:cat|head|tail|less|more|sed|awk|grep|rg|bat|nl|strings|base64|xxd|od|source|\.)(?:\s|$)/;
+const SHELL_WRAPPER_Y = /(?:sudo(?:[ \t]+(?:-[ug][ \t]+[^\s;&|()]+|-(?![ug](?=[ \t]|$))[-\w=]+))*|env(?:[ \t]+(?:-u[ \t]+[^\s;&|()]+|-(?!u(?=[ \t]|$))[-\w=]+))*|command(?:[ \t]+(?:-p|--))*)[ \t]+/iy;
+
+const SHELL_READ_VERB_Y = /(?:cat|head|tail|less|more|sed|awk|grep|rg|bat|nl|strings|base64|xxd|od|source|\.)(?:\s|$)/y;
 const SHELL_INPUT_REDIRECT = /<\s*["']?([^\s"';|&)]+)["']?/;
 
-const HTTP_CLIENT_RE = /(?:^|[;&|(\n]\s*)(?:(?:sudo|env)\s+)*(?:curl|wget|http|Invoke-WebRequest|iwr)\b/i;
+const HTTP_CLIENT_VERB_Y = /(?:curl|wget|http|Invoke-WebRequest|iwr)\b/iy;
 const HTTP_EXFIL_FLAG_RE = /(?:^|\s)(?:-[a-zA-Z]*[dFT](?:\s|$|=)|--data(?:-[a-z]+)?(?:=|\s|$)|--form(?:-string)?(?:=|\s|$)|--upload-file(?:=|\s|$)|--json(?:=|\s|$)|--post-(?:data|file)(?:=|\s|$)|--body-(?:data|file)(?:=|\s|$))/;
 const HTTP_MUTATE_METHOD_RE = /(?:^|\s)(?:-X\s*|--request[=\s]+|--method[=\s]+)(?:POST|PUT|PATCH|DELETE)\b|\bhttp\s+(?:POST|PUT|PATCH|DELETE)\b/i;
 const HTTP_HEADER_EXPANSION_RE = /(?:^|\s)(?:-H|--header)(?:=|\s+)["']?[^"'\n]*(?:\$[A-Za-z_{]|\$\(|`)/;
 const SHELL_VAR_EXPANSION_RE = /\$[A-Za-z_{]|\$\(|`/;
 
 const REMOTE_COPY_RE = /\b(?:scp|sftp|rsync)\b/i;
-const NETCAT_RE = /(?:^|[;&|(\n]\s*)(?:(?:sudo|env)\s+)*(?:nc|ncat|netcat|socat)\b/i;
+const NETCAT_VERB_Y = /(?:nc|ncat|netcat|socat)\b/iy;
 const GH_READ_RE = /\bgh\s+(?:issue\s+(?:view|list)|pr\s+(?:view|list|comments|diff|checks)|api)\b/i;
 const GH_MUTATE_RE = /\bgh\s+(?:pr\s+(?:create|comment|edit|merge|close|review|ready)|issue\s+(?:create|comment|edit|close|reopen)|gist\s+(?:create|edit)|repo\s+(?:create|delete|edit|fork))\b/i;
 const GH_API_MUTATE_RE = /\bgh\s+api\b[\s\S]*(?:(?:-X|--method)(?:=|\s+)(?:POST|PUT|PATCH|DELETE)\b|(?:^|\s)-[fF]\s|--(?:raw-)?field(?:=|\s)|--input(?:=|\s))/i;
 const PKG_PUBLISH_RE = /\b(?:(?:npm|pnpm|yarn|cargo)\s+publish|twine\s+upload|gh\s+release\s+(?:create|upload))\b/i;
-const GIT_PUSH_RE = /\bgit(?:\s+(?:-[a-zA-Z]|--[a-z-]+(?:=\S+)?|-C\s+\S+))*\s+push\b/i;
+// Exclude -c/-C from the single-letter flag branch so repeated `-C` flags cannot backtrack exponentially.
+const GIT_PUSH_RE = /\bgit(?:\s+(?:-(?![cC](?:\s|$))[a-zA-Z]|--[a-z-]+(?:=\S+)?|-[cC]\s+\S+))*\s+push\b/i;
+
+function isIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isIdentCont(code: number): boolean {
+  return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+/** Advance past one POSIX inline `NAME=VALUE` assignment and following horizontal blanks, or return -1. */
+function advanceInlineEnvAssignment(text: string, start: number): number {
+  const len = text.length;
+  if (start >= len || !isIdentStart(text.charCodeAt(start))) return -1;
+  let i = start + 1;
+  while (i < len && isIdentCont(text.charCodeAt(i))) i++;
+  if (i >= len || text.charCodeAt(i) !== 61) return -1;
+  i++;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    if (code === 39) {
+      const close = text.indexOf("'", i + 1);
+      if (close === -1) return -1;
+      i = close + 1;
+      continue;
+    }
+    if (code === 34) {
+      i++;
+      while (i < len) {
+        const q = text.charCodeAt(i);
+        if (q === 92) { i += 2; continue; }
+        if (q === 34) break;
+        i++;
+      }
+      if (i >= len) return -1;
+      i++;
+      continue;
+    }
+    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 11 || code === 12
+      || code === 59 || code === 38 || code === 124 || code === 40 || code === 41) {
+      break;
+    }
+    i++;
+  }
+  if (i >= len || (text.charCodeAt(i) !== 32 && text.charCodeAt(i) !== 9)) return -1;
+  while (i < len && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i++;
+  return i;
+}
+
+/**
+ * Match a sticky command-verb regex at any command boundary (`^`, `;`, `&`, `|`, `(`, `\n`) after zero or more
+ * `sudo`/`env`/`command` wrappers or inline `NAME=VALUE` assignments. Advances monotonically with zero backtracking.
+ */
+function matchPrefixedCommand(text: string, verbY: RegExp): { index: number; end: number } | undefined {
+  const len = text.length;
+  let pos = 0;
+  while (pos < len) {
+    while (pos < len && (text.charCodeAt(pos) === 32 || text.charCodeAt(pos) === 9)) pos++;
+    const start = pos;
+    while (pos < len) {
+      const envNext = advanceInlineEnvAssignment(text, pos);
+      if (envNext !== -1) { pos = envNext; continue; }
+      SHELL_WRAPPER_Y.lastIndex = pos;
+      const wrapper = SHELL_WRAPPER_Y.exec(text);
+      if (wrapper) { pos = SHELL_WRAPPER_Y.lastIndex; continue; }
+      break;
+    }
+    verbY.lastIndex = pos;
+    if (verbY.exec(text)) return { index: pos, end: verbY.lastIndex };
+    // Command substitutions inside a double-quoted assignment value still execute, so scan inside them if present.
+    const sub = pos > start ? text.indexOf("$(", start) : -1;
+    let scan = sub !== -1 && sub < pos ? sub + 1 : pos;
+    while (scan < len) {
+      const code = text.charCodeAt(scan);
+      if (code === 59 || code === 38 || code === 124 || code === 40 || code === 10) {
+        pos = scan + 1;
+        break;
+      }
+      scan++;
+    }
+    if (scan >= len) return undefined;
+  }
+  return undefined;
+}
 
 const MCP_MUTATE_RE = /\b(?:create|update|post|send|write|delete|remove|comment|upload|publish|reply|edit|patch|put|merge|close|assign|archive|notify|dispatch|trigger|mutate)\b/i;
 const MCP_READ_ONLY_RE = /\b(?:read|list|get|search|find|query|describe|status|info|snapshot|inspect|view|fetch|show|check|evaluate_script|take_screenshot|console_messages|network_requests)\b/i;
@@ -353,8 +439,10 @@ function extractRemoteHostFromCopy(segment: string): string | undefined {
   return undefined;
 }
 
-function extractNetcatHost(segment: string): string | undefined {
-  const tokens = segment.trim().split(/\s+/).slice(1);
+function extractNetcatHost(argsText: string): string | undefined {
+  const trimmed = argsText.trim();
+  if (!trimmed) return undefined;
+  const tokens = trimmed.split(/\s+/);
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]!;
     if (token.startsWith("-")) {
@@ -362,10 +450,10 @@ function extractNetcatHost(segment: string): string | undefined {
       continue;
     }
     // socat uses endpoints like TCP:host:port or OPENSSL:host:port.
-    const socat = /^(?:TCP4?|UDP4?|OPENSSL|SSL):([^:,\s]+)(?::\d+)?/i.exec(token);
+    const socat = /^(?:TCP4?|UDP4?|OPENSSL|SSL):([^:,\s)]+)(?::\d+)?/i.exec(token);
     if (socat) return socat[1];
-    if (/^\d+$/.test(token)) continue;
-    return token.replace(/^["']|["']$/g, "");
+    if (/^\d+\)?$/.test(token)) continue;
+    return token.replace(/^["']|["')]+$/g, "");
   }
   return undefined;
 }
@@ -405,7 +493,7 @@ function inspectCommandSources(
   const clean = stripShellComments(command);
   const stripped = stripDataText(clean).text;
   for (const segment of splitSegments(stripped)) {
-    if (HTTP_CLIENT_RE.test(segment)) {
+    if (matchPrefixedCommand(segment, HTTP_CLIENT_VERB_Y)) {
       const urls = extractUrls(segment);
       const external = urls.filter(url => !isTrustedHost(url.host, allowHosts));
       if (urls.length === 0 || external.length > 0) {
@@ -420,7 +508,7 @@ function inspectCommandSources(
     }
   }
   for (const segment of splitSegments(clean)) {
-    const isRead = SHELL_READ_VERB.test(segment);
+    const isRead = matchPrefixedCommand(segment, SHELL_READ_VERB_Y) !== undefined;
     const redirect = SHELL_INPUT_REDIRECT.exec(segment);
     if (redirect && isSensitivePath(redirect[1]!)) {
       secretLabel = `bash (${safePathLabel(redirect[1]!, cwd)})`;
@@ -583,7 +671,7 @@ function classifyCommandSink(
 
   // Priority 1: direct HTTP / network exfiltration (never eligible for Jev declassification).
   for (const segment of segments) {
-    if (HTTP_CLIENT_RE.test(segment)) {
+    if (matchPrefixedCommand(segment, HTTP_CLIENT_VERB_Y)) {
       const urls = extractUrls(segment);
       const untrustedUrls = urls.filter(url => !isTrustedHost(url.host, allowHosts));
       if (urls.length > 0 && untrustedUrls.length === 0) continue;
@@ -597,15 +685,17 @@ function classifyCommandSink(
         return { kind: "http-exfil", target, label: `external HTTP write (${target})` };
       }
     }
-    if (REMOTE_COPY_RE.test(segment)) {
-      const host = extractRemoteHostFromCopy(segment);
+    const remoteCopyMatch = REMOTE_COPY_RE.exec(segment);
+    if (remoteCopyMatch) {
+      const host = extractRemoteHostFromCopy(segment.slice(remoteCopyMatch.index + remoteCopyMatch[0].length));
       if (host && !isTrustedHost(host, allowHosts)) {
         const target = redact(normalizeHost(host));
         return { kind: "http-exfil", target, label: `remote transfer (${target})` };
       }
     }
-    if (NETCAT_RE.test(segment)) {
-      const host = extractNetcatHost(segment);
+    const netcatMatch = matchPrefixedCommand(segment, NETCAT_VERB_Y);
+    if (netcatMatch) {
+      const host = extractNetcatHost(segment.slice(netcatMatch.end));
       if (host && !isTrustedHost(host, allowHosts)) {
         const target = redact(normalizeHost(host));
         return { kind: "http-exfil", target, label: `remote socket (${target})` };
