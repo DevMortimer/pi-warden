@@ -934,6 +934,143 @@ test("WardenS1OnnxBackend auto-probes CUDA on NVIDIA Linux and DirectML on Windo
   }
 });
 
+test("PI_WARDEN_ONNX_PROVIDERS=cpu puts every session on the CPU provider and leaves the platform defaults alone", async () => {
+  const dir = makeTempDir("ws1-ep-override-");
+  try {
+    const modelDir = join(dir, "model");
+    mkdirSync(modelDir, { recursive: true });
+    writeFileSync(
+      join(modelDir, "onnx_manifest.json"),
+      JSON.stringify({
+        architecture: { hidden_size: 1024 },
+        models: {
+          embed: { onnx: "embed.onnx" },
+          backbone: { onnx: "backbone.onnx", outputs: ["hidden"] },
+          heads: { onnx: "heads.onnx" },
+        },
+        auxiliary: { tokenizer: "tokenizer.json" },
+      }),
+    );
+    writeFileSync(join(modelDir, "tokenizer.json"), JSON.stringify({ model: { vocab: { a: 0 }, merges: [] } }));
+
+    const logPath = join(dir, "creates.json");
+    const writeStub = (name: string, failGpu: boolean): string => {
+      const stubPath = join(dir, name);
+      writeFileSync(
+        stubPath,
+        [
+          `import { appendFileSync } from "node:fs";`,
+          `import { basename } from "node:path";`,
+          `export class Tensor { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; } }`,
+          `export const InferenceSession = {`,
+          `  async create(modelPath, opts) {`,
+          `    appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ model: basename(modelPath), eps: opts.executionProviders }) + "\\n");`,
+          failGpu
+            ? `    if (opts.executionProviders.some((ep) => ep !== "cpu")) throw new Error("EP shared library unavailable");`
+            : `    void opts;`,
+          `    return { async run() { return {}; } };`,
+          `  },`,
+          `};`,
+        ].join("\n"),
+      );
+      return stubPath;
+    };
+    const failGpuStub = writeStub("ort-gpu-fails.mjs", true);
+    const okStub = writeStub("ort-all-ok.mjs", false);
+    const creates = (): Array<{ model: string; eps: string[] }> =>
+      existsSync(logPath)
+        ? readFileSync(logPath, "utf8")
+            .split("\n")
+            .filter((line) => line.trim())
+            .map((line) => JSON.parse(line))
+        : [];
+    const load = (params: { ortPath: string; platform: NodeJS.Platform; env: NodeJS.ProcessEnv; hasNvidiaDevice?: boolean; providers?: readonly string[] }) => {
+      // The stub module is cached per URL, so the log is the only per-load record: clear it first.
+      writeFileSync(logPath, "");
+      return WardenS1OnnxBackend.loadFromLocalDir({
+        modelDir,
+        ortPath: params.ortPath,
+        platform: params.platform,
+        env: params.env,
+        hasNvidiaDevice: params.hasNvidiaDevice ?? false,
+        ...(params.providers ? { providers: params.providers } : {}),
+      });
+    };
+    const assertCpuOnlyCreations = (label: string): void => {
+      const log = creates();
+      assert.deepEqual(
+        log.map((c) => c.model),
+        ["embed.onnx", "backbone.onnx", "heads.onnx"],
+        `${label}: embed, backbone, and heads must each be created once`,
+      );
+      for (const c of log) assert.deepEqual(c.eps, ["cpu"], `${label}: ${c.model} must not be offered a GPU provider`);
+    };
+
+    // Windows keeps DirectML by default: the GPU attempt fails, then the CPU fallback carries all three.
+    const winDefault = await load({ ortPath: failGpuStub, platform: "win32", env: {} });
+    assert.equal(winDefault.activeExecutionProvider, "cpu");
+    assert.deepEqual(
+      creates().map((c) => c.eps),
+      [["dml", "cpu"], ["cpu"], ["cpu"], ["cpu"]],
+      "win32 default must try DirectML once, then create all three sessions on CPU",
+    );
+
+    const winOverride = await load({ ortPath: failGpuStub, platform: "win32", env: { PI_WARDEN_ONNX_PROVIDERS: "cpu" } });
+    assert.equal(winOverride.activeExecutionProvider, "cpu");
+    assertCpuOnlyCreations("win32 with PI_WARDEN_ONNX_PROVIDERS=cpu");
+
+    // Linux with an NVIDIA device keeps CUDA by default, and the override skips it without a creation attempt.
+    const linuxDefault = await load({ ortPath: failGpuStub, platform: "linux", env: {}, hasNvidiaDevice: true });
+    assert.equal(linuxDefault.activeExecutionProvider, "cpu");
+    assert.deepEqual(creates().map((c) => c.eps), [["cuda", "cpu"], ["cpu"], ["cpu"], ["cpu"]]);
+
+    const linuxOverride = await load({
+      ortPath: failGpuStub,
+      platform: "linux",
+      env: { PI_WARDEN_ONNX_PROVIDERS: "cpu" },
+      hasNvidiaDevice: true,
+    });
+    assert.equal(linuxOverride.activeExecutionProvider, "cpu");
+    assertCpuOnlyCreations("nvidia linux with PI_WARDEN_ONNX_PROVIDERS=cpu");
+    // A GPU-capable host with a working accelerator must still pick CPU when the override is set.
+    const linuxOverrideOk = await load({
+      ortPath: okStub,
+      platform: "linux",
+      env: { PI_WARDEN_ONNX_PROVIDERS: "cpu" },
+      hasNvidiaDevice: true,
+    });
+    assert.equal(linuxOverrideOk.activeExecutionProvider, "cpu");
+    assertCpuOnlyCreations("nvidia linux override with a healthy GPU stub");
+
+    // Surrounding whitespace and mixed case are accepted; unknown, empty, and absent values fall back to detection.
+    for (const raw of [" CPU ", "Cpu", "cpu\n"]) {
+      await load({ ortPath: okStub, platform: "win32", env: { PI_WARDEN_ONNX_PROVIDERS: raw } });
+      assertCpuOnlyCreations(`win32 with PI_WARDEN_ONNX_PROVIDERS=${JSON.stringify(raw)}`);
+    }
+    for (const raw of ["", "gpu", "dml", "cuda,cpu"]) {
+      await load({ ortPath: failGpuStub, platform: "win32", env: { PI_WARDEN_ONNX_PROVIDERS: raw } });
+      assert.deepEqual(
+        creates().map((c) => c.eps)[0],
+        ["dml", "cpu"],
+        `win32 with PI_WARDEN_ONNX_PROVIDERS=${JSON.stringify(raw)} must keep the DirectML default`,
+      );
+    }
+
+    // An explicit provider list still wins over the environment override.
+    await assert.rejects(load({ ortPath: failGpuStub, platform: "win32", env: { PI_WARDEN_ONNX_PROVIDERS: "cpu" }, providers: ["dml"] }));
+    assert.deepEqual(
+      creates().map((c) => ({ model: c.model, eps: c.eps })),
+      [{ model: "embed.onnx", eps: ["dml"] }],
+      "explicit providers: [dml] must be used as given, with no CPU candidate behind it",
+    );
+    const explicitCpu = await load({ ortPath: okStub, platform: "win32", env: { PI_WARDEN_ONNX_PROVIDERS: "dml" }, providers: ["cpu"] });
+    assert.equal(explicitCpu.activeExecutionProvider, "cpu");
+    assertCpuOnlyCreations("explicit providers: [cpu]");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("stopWardenS1Daemon escalates to SIGKILL on SIGTERM-ignoring worker and reaps orphaned PIDs", async () => {
   const stateDir = makeTempDir("ws1-sigkill-");
   const stubbornScript = [

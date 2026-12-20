@@ -931,6 +931,10 @@ function resolveOnnxProviderCandidates(params: {
   }
   const platform = params.platform ?? process.platform;
   const env = params.env ?? process.env;
+  // `cpu` only: the escape hatch for a host whose DirectML or CUDA provider fails at inference, not at creation (pi-typesafe#56).
+  if (env.PI_WARDEN_ONNX_PROVIDERS?.trim().toLowerCase() === "cpu") {
+    return [["cpu"]];
+  }
   if (platform === "linux") {
     const cudaVisible = env.CUDA_VISIBLE_DEVICES?.trim();
     const hasCudaEnv = Boolean(cudaVisible && cudaVisible !== "-1");

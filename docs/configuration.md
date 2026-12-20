@@ -388,6 +388,7 @@ It is a backstop for sanctioned work, not a boundary anyone hostile respects: ke
 | `HF_TOKEN=<token>` | Sent as the bearer token of the download requests, for a gated mirror. |
 | `PI_WARDEN_PYTHON=<path>` | The Python the MLX runtime probes first for `mlx` and `mlx_lm`, before the managed `<cache>/runtime/mlx-venv/bin/python3`. |
 | `PI_WARDEN_ONNX_THREADS=<n>` | Overrides the ONNX Runtime `intraOpNumThreads` cap (default `min(4, max(1, cpus <= 3 ? cpus : floor(cpus / 2)))`). |
+| `PI_WARDEN_ONNX_PROVIDERS=cpu` | Puts every local Warden-S1 ONNX session on the CPU provider, in place of `cuda` (a Linux host with an NVIDIA device) or `dml` (Windows). `cpu` is the only value this variable understands; anything else leaves the platform choice alone. Read once by the worker at startup, so a running daemon keeps its old provider until it exits or the editor restarts. See [Local Warden-S1](#local-warden-s1). |
 | `PI_WARDEN_S1_MOCK_WEIGHTS=1` | For tests and proofs: the local daemon runs small synthetic weights in place of the download, so its answers mean nothing. Never set it for real work. |
 | `PI_WARDEN_MODE=steer\|confirm\|advise` | Overrides `mode`. |
 | `PI_WARDEN_DB=<path>` | SQLite file for the hold records, instead of `holds.db` next to the user config. |
@@ -411,6 +412,8 @@ It is a backstop for sanctioned work, not a boundary anyone hostile respects: ke
 | `"auto"` | missing | TypeSafe when you consented and a key is usable, else pattern checks, with no notice about the local model. With `autoDownload: true` the download runs meanwhile. |
 
 A download that fails says so once and is not retried by itself; `/warden model download` resumes it. `/warden model remove` stops the daemon for every session that shares it and deletes the weights. What the local judge does differently from a cloud one (the warmed transcript, abstention, the cited turn) is in [guards.md](guards.md#local-warden-s1).
+
+On Windows, DirectML can create all three ONNX sessions and then fail the first evaluation on MatMul with a `80070057` error, and a Linux CUDA host can fail the same way. A session is bound to a provider at creation, so the fix is to start the worker on the CPU provider: set `PI_WARDEN_ONNX_PROVIDERS=cpu` in the environment Pi starts from, for example `$env:PI_WARDEN_ONNX_PROVIDERS = "cpu"` in PowerShell before launching Pi. The worker reads it only at startup, so a daemon that is already running keeps its provider until it exits after `localModel.idleShutdownSec` (default 1800 s) or the editor restarts; nothing is re-downloaded. pi-warden and pi-typesafe share that one daemon and its weights, so the variable has to be set wherever either of them starts it.
 
 ### Liquid AI backend
 
