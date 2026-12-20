@@ -6,7 +6,9 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 ## Unreleased
 
-<!-- Empty. Next release starts here. -->
+### Fixed
+
+- **CPU-only ONNX escape hatch for a failing GPU provider:** `PI_WARDEN_ONNX_PROVIDERS=cpu` now forces every Warden-S1 ONNX session (embed, backbone, heads) onto the CPU provider when the daemon starts. This mirrors pi-typesafe 0.19.1 and covers Windows hosts where DirectML creates sessions but fails at inference (`80070057` in MatMul), and Linux hosts with CUDA. Explicit provider selection still wins; unknown values are ignored. An existing shared daemon must be restarted for the setting to take effect.
 
 ## 2.21.6
 
