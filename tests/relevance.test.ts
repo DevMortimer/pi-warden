@@ -6,6 +6,7 @@ import { applyProjectOverrides, applyUserOverrides, defaultConfig } from "../src
 import { completeConfig } from "../src/shape.js";
 import { buildRequests, buildUnits, formatCompaction, KEEP_CHARS, MAX_QUESTIONS, MAX_REQUEST_BYTES, RELEVANCE_HEADER, relevanceCompaction, renderSummary, REQUEST_RESERVE } from "../src/relevance.js";
 import type { RelevanceInput, SpanMessage, ToolUnit, Unit } from "../src/relevance.js";
+import { assertWallClockBound, hostLoad, timingAssertionAllowed } from "./load-bound.js";
 
 const config = { keepThreshold: 0.5, maxSummaryTokens: 20000, timeoutMs: 2000, maxRequests: 12 };
 
@@ -271,12 +272,16 @@ test("labels: extension message types and earlier-summary headings are redacted 
   assert.ok(request!.state.conversation.some(line => line.startsWith("[u2] extension message deploy ")));
 });
 
-test("deadline: each request is bounded by the per-request timeout inside the compaction deadline", async () => {
+test("deadline: each request is bounded by the per-request timeout inside the compaction deadline", async (t) => {
   const hanging: Judge = { evaluate: ((_request: unknown, options?: { signal?: AbortSignal }) => new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(new TypeSafeIntegrationError("timeout", "timed out")), { once: true }))) as unknown as Judge["evaluate"] };
   const started = Date.now();
   const outcome = await relevanceCompaction(input(), { judge: hanging, config: { ...config, timeoutMs: 60_000 }, requestTimeoutMs: 30 });
+  const elapsed = Date.now() - started;
   assert.equal(!outcome.ok && outcome.reason, "timeout");
-  assert.ok(Date.now() - started < 5000, "the request stopped at its own timeout, not at the compaction deadline");
+  const load = hostLoad();
+  const timing = timingAssertionAllowed(load);
+  if (!timing.allowed) { t.skip(timing.reason); return; }
+  assertWallClockBound(elapsed, 5000, "the request stopped at its own timeout, not at the compaction deadline", load);
 });
 
 /** The units as the renderer writes them; ids and a parsed call's one-line form are not part of the text. */

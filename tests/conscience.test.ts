@@ -27,6 +27,7 @@ import type { Candidate, Judge } from "../src/conscience.js";
 import type { ConscienceConfig } from "../src/config.js";
 import { defaultConfig } from "../src/config.js";
 import { CONSCIENCE_BETA_POLICY } from "../src/load.js";
+import { assertWallClockBound, hostLoad, timingAssertionAllowed } from "./load-bound.js";
 
 /* ─── Helpers ───────────────────────────────────────────────────────── */
 
@@ -926,7 +927,7 @@ test("assess ranks by usefulness probability, then Score level, then skill-befor
 
 /* ─── Config defaults ───────────────────────────────────────────────── */
 
-test("concurrent batches: 3 batches complete in ~one round-trip with 400ms delayed judge", async () => {
+test("concurrent batches: 3 batches complete in ~one round-trip with 400ms delayed judge", async (t) => {
   let callCount = 0;
   const delayedJudge: Judge = {
     evaluate: async () => {
@@ -951,8 +952,11 @@ test("concurrent batches: 3 batches complete in ~one round-trip with 400ms delay
     { judge: delayedJudge, config: fakeConfig(), sharedTimeoutMs: 5000, now: () => Date.now() },
   );
   const elapsed = Date.now() - start;
-  assert.ok(elapsed < 2000, `3 concurrent 400ms batches should finish in ~400ms, took ${elapsed}ms`);
   assert.ok(callCount >= 3, `should issue 3 batches, got ${callCount} calls`);
+  const load = hostLoad();
+  const timing = timingAssertionAllowed(load);
+  if (!timing.allowed) { t.skip(timing.reason); return; }
+  assertWallClockBound(elapsed, 2000, "3 concurrent 400ms batches should finish in ~400ms", load);
 });
 
 

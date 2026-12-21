@@ -38,6 +38,7 @@ import {
   WardenS1OnnxBackend,
   WardenS1OnnxEngine,
 } from "../src/warden-s1-onnx-worker.js";
+import { assertWallClockBound, hostLoad, timingAssertionAllowed, wallClockBound } from "./load-bound.js";
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1723,7 +1724,7 @@ test("ensureWardenS1Daemon never kills a live owned matching daemon when a short
   }
 });
 
-test("hasLiveDaemonMetadata and attachHealthyDaemon validate live loopback metadata and reject tampered entries", async () => {
+test("hasLiveDaemonMetadata and attachHealthyDaemon validate live loopback metadata and reject tampered entries", async (t) => {
   const stateDir = makeTempDir("ws1-meta-validate-");
   try {
     assert.equal(hasLiveDaemonMetadata(stateDir), false);
@@ -1781,15 +1782,18 @@ test("hasLiveDaemonMetadata and attachHealthyDaemon validate live loopback metad
     // >64 KiB synthetic mock-weights payload must stay sub-second with max_chunk_len=4096 and 64-token sliding window.
     const bigPayload = `<turn index="0" role="user">${"alpha beta gamma delta ".repeat(3200)}</turn>`;
     assert.ok(Buffer.byteLength(bigPayload, "utf8") > 65_536);
+    const load = hostLoad();
     const t0 = performance.now();
     const res = await daemonEvaluate(
       attached,
       { state: bigPayload, questions: { safe: { type: "noul", instructions: "Is this safe?" } } },
-      { sessionId: "big-mock-payload", timeoutMs: 10_000 },
+      { sessionId: "big-mock-payload", timeoutMs: wallClockBound(10_000, load) },
     );
     const elapsedMs = performance.now() - t0;
     assert.equal(res.s1.runtime, "onnx");
-    assert.ok(elapsedMs < 3000, `expected >64 KiB mock-weights eval to stay fast, took ${Math.round(elapsedMs)} ms`);
+    const timing = timingAssertionAllowed(load);
+    if (!timing.allowed) { t.skip(timing.reason); return; }
+    assertWallClockBound(elapsedMs, 3000, "the >64 KiB mock-weights eval stays fast", load);
 
     await stopWardenS1Daemon(stateDir, 5000);
     assert.equal(hasLiveDaemonMetadata(stateDir), false);

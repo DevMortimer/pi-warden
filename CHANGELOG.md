@@ -4,22 +4,23 @@ Notable changes to pi-warden, newest first. Versions follow semver. The publishe
 
 How to keep this current: add the entry in the same pull request as the change, under `Unreleased`. The release commit renames `Unreleased` to the version it ships and adds its own notes. Entries before 0.10.0 are one-line summaries taken from the release commit headers; the detail for those is in `git log`.
 
-## 2.21.7
-
-### Fixed
-
-- **CPU-only ONNX escape hatch for a failing GPU provider:** `PI_WARDEN_ONNX_PROVIDERS=cpu` now forces every Warden-S1 ONNX session (embed, backbone, heads) onto the CPU provider when the daemon starts. This mirrors pi-typesafe 0.19.1 and covers Windows hosts where DirectML creates sessions but fails at inference (`80070057` in MatMul), and Linux hosts with CUDA. Explicit provider selection still wins; unknown values are ignored. An existing shared daemon must be restarted for the setting to take effect.
-
-## 2.21.8
+## Unreleased
 
 ### Fixed
 
 - **Automatic CPU fallback when the first ONNX inference fails:** a Warden-S1 ONNX provider that creates all three sessions and then fails its first inference (`80070057` in MatMul on Windows DirectML, the same shape on a Linux CUDA host) now heals itself. The worker releases the sessions, creates all three on the next resolved candidate (CPU), retries that one inference once, and records the swap (`dml -> cpu`, with the error) as one log line and as `provider_fallback` in the daemon stats. `PI_WARDEN_ONNX_PROVIDERS=cpu` and an explicit provider list still yield a single candidate, so neither falls back, and a failing retry is reported without a second swap.
 
-## Unreleased
+## 2.21.8
 
-<!-- Empty. Next release starts here. -->
+### Fixed
 
+- **Load-aware wall-clock bounds in the test suite:** Behavioral timing assertions (Claude hook FIFO reads, a stalled git child, the hook deadlines, the Warden-S1 >64 KiB mock-weights eval, and the filter/conscience concurrency checks) now scale their second-budgets by the host's one-minute load average over its CPU count instead of failing a saturated host; past 8x load the test records the measured load and skips, and an idle host keeps every strict bound.
+
+## 2.21.7
+
+### Fixed
+
+- **CPU-only ONNX escape hatch for a failing GPU provider:** `PI_WARDEN_ONNX_PROVIDERS=cpu` now forces every Warden-S1 ONNX session (embed, backbone, heads) onto the CPU provider when the daemon starts. This mirrors pi-typesafe 0.19.1 and covers Windows hosts where DirectML creates sessions but fails at inference (`80070057` in MatMul), and Linux hosts with CUDA. Explicit provider selection still wins; unknown values are ignored. An existing shared daemon must be restarted for the setting to take effect.
 
 ## 2.21.6
 
