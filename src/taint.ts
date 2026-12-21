@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import type { TaintConfig } from "./config.js";
 import {
@@ -9,6 +10,7 @@ import {
   resolveEphemeralRoots,
   stripDataText,
   stripShellComments,
+  realTarget,
   writeSinkTargets,
 } from "./guard.js";
 import { findSecrets, partitionSecrets, redact } from "./redact.js";
@@ -39,12 +41,27 @@ export interface TaintSourceEvent {
   pattern?: string;
 }
 
+export type ExternalWriteBearing = "clear" | "carries" | "unverifiable";
+
 export interface TaintSinkClassification {
   kind: TaintSinkKind;
   /** Redacted target identifier (hostname, MCP service, or basename) for diagnostics and call-scoped rulings. */
   target?: string;
   /** Short human label for verdicts and traces. */
   label: string;
+  /** For external-write: whether the call's own payload can carry tainted bytes. */
+  bearing?: ExternalWriteBearing;
+  /** For external-write: target is a sensitive or host-persistence path. */
+  persistence?: boolean;
+}
+
+export interface PendingHold {
+  token: string;
+  kind: TaintSinkKind;
+  target?: string;
+  label: string;
+  id: TaintRuleId;
+  turn: number;
 }
 
 export interface TaintSourceInput {
@@ -103,6 +120,8 @@ export interface TaintCheckResult {
   sources: string[];
   /** True when a post-taint single-use call-scoped user ruling released this sink without laundering session taint. */
   rulingApplied?: boolean;
+  /** Short ticket token for a held call; reply `confirm <token>` to release that exact call once. */
+  holdToken?: string;
   /** True only for taint-lethal-trifecta on developer collaboration sinks eligible for Jev semantic declassification. */
   jevDeclassifiable?: boolean;
 }
@@ -124,6 +143,7 @@ export interface TaintSnapshot {
   warnedCount: number;
   declassifiedCount: number;
   rulingsGranted: number;
+  pendingHolds: readonly PendingHold[];
   sources: {
     untrusted: readonly TaintSourceEvent[];
     secret: readonly TaintSourceEvent[];
@@ -295,6 +315,99 @@ const OFFLINE_INJECTION_RULES: ReadonlyArray<{ name: string; test: (text: string
 
 const DEV_NULL_TARGETS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"]);
 
+const PERSISTENCE_BASENAMES = new Set([".bashrc", ".zshrc", ".bash_profile", ".bash_login", ".zprofile", ".zshenv", ".profile", "crontab", "sudoers"]);
+const PATH_BIN_DIRS = ["/usr/local/bin/", "/opt/homebrew/bin/", "/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/"];
+const FOLLOW_REDIRECT_RE = /(?:^|\s)(?:-[a-zA-Z]*L(?:\s|$)|--location(?:\s|$|=)|--follow\b)/;
+
+/** Sensitive or host-persistence target: credential paths plus shell rc, ssh/aws, git hooks/config, schedulers, sudoers, PATH bins. */
+export function isPersistencePath(rawPath: string): boolean {
+  const p = rawPath.replace(/\\/g, "/");
+  if (isSensitivePath(p)) return true;
+  const base = basename(p);
+  if (PERSISTENCE_BASENAMES.has(base)) return true;
+  if (/(?:^|\/)\.(?:ssh|aws|gnupg)(?:\/|$)/.test(p)) return true;
+  if (/\.git\/(?:hooks|config)(?:\/|$)/.test(p)) return true;
+  if (/(?:^|\/)(?:\.config\/systemd|Library\/LaunchAgents|Library\/LaunchDaemons|etc\/cron[^/]*|etc\/systemd|etc\/sudoers\.d|var\/spool\/cron)(?:\/|$)/.test(p)) return true;
+  if (/\/(?:LaunchAgents|LaunchDaemons)\//.test(p)) return true;
+  if (PATH_BIN_DIRS.some(dir => p.startsWith(dir))) return true;
+  return false;
+}
+
+/** Real containment: `..` and symlinks resolve before the in-project test, so a symlink inside cwd to /etc is external. */
+function containedInProject(resolved: string, cwd: string | undefined): boolean {
+  if (!cwd) return false;
+  const realCwd = realTarget(cwd) ?? cwd;
+  const real = realTarget(resolved) ?? resolved;
+  if (real === realCwd) return true;
+  return projectPath(real, realCwd) !== undefined;
+}
+
+function hashSecret(salt: string, value: string): string {
+  return createHash("sha256").update(`${salt}\0${value}`).digest("hex");
+}
+
+/** Bearing of an inspectable payload: carries only when it holds a live credential (armed values match by salted hash). */
+export function payloadBearing(payload: string | undefined, armedHashes: ReadonlySet<string>, salt: string): ExternalWriteBearing {
+  if (payload === undefined) return "unverifiable";
+  if (!payload) return "clear";
+  const candidates = partitionSecrets(findSecrets(payload), payload).real;
+  for (const value of candidates) {
+    if (armedHashes.size === 0 || armedHashes.has(hashSecret(salt, value))) return "carries";
+    return "carries"; // any live credential in an outbound payload can carry taint, armed match or not
+  }
+  return "clear";
+}
+
+function writePayloadOf(input: Record<string, unknown>): string | undefined {
+  if (typeof input.content === "string") return input.content;
+  if (typeof input.Content === "string") return input.Content;
+  if (typeof input.newText === "string") return input.newText;
+  if (typeof input.new_string === "string") return input.new_string;
+  if (typeof input.Replacement === "string") return input.Replacement;
+  if (Array.isArray(input.edits) || Array.isArray(input.Edits)) {
+    const parts: string[] = [];
+    for (const item of [...(input.edits as unknown[] ?? []), ...(input.Edits as unknown[] ?? [])]) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      for (const key of ["newText", "new_string", "Replacement"]) if (typeof rec[key] === "string") parts.push(rec[key] as string);
+    }
+    return parts.join("\n");
+  }
+  return undefined;
+}
+
+/** Bearing of a shell redirect/tee write: literal echo/printf text is inspectable; expansion, pipes, heredocs, reads are not. */
+function commandWriteBearing(command: string): ExternalWriteBearing {
+  if (/<<<?|\$\(|`|\$[A-Za-z_{]/.test(command)) return "unverifiable";
+  // A pipe feeding the write, or a file-read verb producing the bytes, means the payload is not in the call text.
+  if (command.includes("|") || matchPrefixedCommand(command.trim(), SHELL_READ_VERB_Y)) return "unverifiable";
+  const literal = /^\s*(?:echo|printf)\b[\s\S]*?(?=>|\btee\b|$)/.exec(command);
+  if (literal) {
+    const text = literal[0].replace(/^\s*(?:echo|printf)\b/, "").replace(/-[a-zA-Z]+/g, " ").replace(/^["']|["']$/g, "");
+    return partitionSecrets(findSecrets(text), text).real.length > 0 ? "carries" : "clear";
+  }
+  return "unverifiable";
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const rec = value as Record<string, unknown>;
+  return `{${Object.keys(rec).sort().map(k => `${JSON.stringify(k)}:${stableStringify(rec[k])}`).join(",")}}`;
+}
+
+export function holdTokenFor(kind: TaintSinkKind, target: string | undefined, input: Record<string, unknown>): string {
+  return createHash("sha256").update(`${kind}\0${target ?? ""}\0${stableStringify(input)}`).digest("hex").slice(0, 6);
+}
+
+const BARE_AFFIRMATIONS = new Set(["yes", "confirm", "go ahead", "ok", "okay", "proceed", "approved", "do it", "yes please"]);
+
+export function isBareAffirmation(prompt: string): boolean {
+  const normalized = prompt.trim().toLowerCase().replace(/[.!\s]+$/g, "").replace(/\s+/g, " ");
+  if (!BARE_AFFIRMATIONS.has(normalized)) return false;
+  return !/\b(?:not|no|don'?t|never|stop)\b/.test(normalized);
+}
+
 // Exact static security banners pi-warden emits; stripping only these fixed sentences prevents self-triggering
 // when logs or transcripts are read back while never letting a spoofed `pi-warden:` prefix hide an injection.
 const WARDEN_SELF_BANNERS: readonly RegExp[] = [
@@ -329,8 +442,10 @@ export function detectOfflineInjection(text: string): string | undefined {
   return undefined;
 }
 
-function normalizeHost(rawHost: string): string {
+export function normalizeHost(rawHost: string): string {
   let host = rawHost.trim().toLowerCase();
+  const at = host.lastIndexOf("@");
+  if (at !== -1) host = host.slice(at + 1);
   if (host.startsWith("[")) {
     const close = host.indexOf("]");
     host = close !== -1 ? host.slice(1, close) : host.slice(1);
@@ -538,7 +653,9 @@ export function classifyTaintSource(source: TaintSourceInput): TaintSourceClassi
   let injectionPattern: string | undefined;
 
   if (!failed) {
-    if (isExternalWebTool(tool)) {
+    if (isExternalWebTool(tool) && outputText !== undefined && !outputText.trim()) {
+      // Empty external output carries no external content, so it cannot arm untrusted taint.
+    } else if (isExternalWebTool(tool)) {
       const urls = extractInputUrls(input);
       const external = urls.filter(url => !isTrustedHost(url.host, allowHosts));
       if (urls.length === 0 || external.length > 0) {
@@ -644,15 +761,21 @@ function classifyFileWriteSink(
   cwd: string | undefined,
   ephemeralRoots: readonly string[],
   hostPaths: readonly string[],
+  payload?: string,
 ): TaintSinkClassification | undefined {
   if (!rawPath) return undefined;
   const resolved = resolveActionPath(rawPath, cwd ?? process.cwd());
-  if (cwd && projectPath(resolved, cwd) !== undefined) return undefined;
+  if (containedInProject(resolved, cwd)) return undefined;
   const roots = resolveEphemeralRoots(ephemeralRoots);
   if (inEphemeralRoot(resolved, roots, cwd)) return undefined;
   if (hostPaths.length > 0 && inHostPath(resolved, hostPaths)) return undefined;
   const target = redact(basename(resolved) || rawPath);
-  return { kind: "external-write", target, label: `external file write (${target})` };
+  const real = realTarget(resolved) ?? resolved;
+  return {
+    kind: "external-write", target, label: `external file write (${target})`,
+    bearing: payload === undefined ? "unverifiable" : (partitionSecrets(findSecrets(payload), payload).real.length > 0 ? "carries" : "clear"),
+    persistence: isPersistencePath(real) || isPersistencePath(resolved),
+  };
 }
 
 function classifyCommandSink(
@@ -674,11 +797,17 @@ function classifyCommandSink(
     if (matchPrefixedCommand(segment, HTTP_CLIENT_VERB_Y)) {
       const urls = extractUrls(segment);
       const untrustedUrls = urls.filter(url => !isTrustedHost(url.host, allowHosts));
-      if (urls.length > 0 && untrustedUrls.length === 0) continue;
       const hasOutboundFlag = HTTP_EXFIL_FLAG_RE.test(segment)
         || HTTP_MUTATE_METHOD_RE.test(segment)
         || HTTP_HEADER_EXPANSION_RE.test(segment)
         || untrustedUrls.some(url => SHELL_VAR_EXPANSION_RE.test(url.raw));
+      // curl -L can redirect a trusted URL anywhere, so the effective host is unverifiable: treat as egress.
+      if (hasOutboundFlag && FOLLOW_REDIRECT_RE.test(segment) && urls.length > 0) {
+        const host = urls[0]!.host;
+        const target = redact(normalizeHost(host));
+        return { kind: "http-exfil", target, label: `external HTTP write (${target}, redirect-following)` };
+      }
+      if (urls.length > 0 && untrustedUrls.length === 0) continue;
       if (hasOutboundFlag) {
         const host = untrustedUrls[0]?.host;
         const target = host && !SHELL_VAR_EXPANSION_RE.test(host) ? redact(normalizeHost(host)) : "remote-host";
@@ -713,11 +842,16 @@ function classifyCommandSink(
   for (const rawTarget of writeSinkTargets(stripped)) {
     if (DEV_NULL_TARGETS.has(rawTarget)) continue;
     const resolved = resolveActionPath(rawTarget, effectiveExecCwd ?? process.cwd());
-    if (projectCwd && projectPath(resolved, projectCwd) !== undefined) continue;
+    if (containedInProject(resolved, projectCwd)) continue;
     if (inEphemeralRoot(resolved, roots, projectCwd)) continue;
     if (hostPaths.length > 0 && inHostPath(resolved, hostPaths)) continue;
     const target = redact(basename(resolved) || rawTarget);
-    return { kind: "external-write", target, label: `external redirect write (${target})` };
+    const real = realTarget(resolved) ?? resolved;
+    return {
+      kind: "external-write", target, label: `external redirect write (${target})`,
+      bearing: commandWriteBearing(stripped),
+      persistence: isPersistencePath(real) || isPersistencePath(resolved),
+    };
   }
 
   // Priority 4: remote git push.
@@ -738,7 +872,7 @@ export function classifyTaintSink(sinkInput: TaintSinkInput): TaintSinkClassific
   const { tool, input, cwd, allowHosts = [], ephemeralRoots = [], hostPaths = [] } = sinkInput;
 
   if (isFileWriteTool(tool)) {
-    return classifyFileWriteSink(inputPathOf(input), cwd, ephemeralRoots, hostPaths);
+    return classifyFileWriteSink(inputPathOf(input), cwd, ephemeralRoots, hostPaths, writePayloadOf(input));
   }
 
   if (tool === "work") {
@@ -746,7 +880,8 @@ export function classifyTaintSink(sinkInput: TaintSinkInput): TaintSinkClassific
     for (const step of workStepsOf(input)) {
       let candidate: TaintSinkClassification | undefined;
       if (step.op === "write" || step.op === "edit") {
-        candidate = classifyFileWriteSink(step.path, cwd, ephemeralRoots, hostPaths);
+        const payload = step.op === "write" ? step.content : step.edits?.map(e => e.newText).join("\n");
+        candidate = classifyFileWriteSink(step.path, cwd, ephemeralRoots, hostPaths, payload);
       } else if (step.op === "run") {
         const stepCwd = step.cwd ? resolveActionPath(step.cwd, cwd ?? process.cwd()) : cwd;
         candidate = classifyCommandSink(step.command, cwd, allowHosts, ephemeralRoots, hostPaths, stepCwd);
@@ -851,8 +986,11 @@ function formatHoldReason(
   untrusted: readonly TaintSourceEvent[],
   secret: readonly TaintSourceEvent[],
   injection: readonly TaintSourceEvent[],
+  token?: string,
 ): string {
-  const recovery = "Recovery: (1) ask the user to explicitly confirm this exact outbound step in their next reply to grant a single-use call ruling, or (2) complete local edits and tests without sending data externally.";
+  const recovery = token
+    ? `Release: reply "confirm ${token}" to allow this exact call once (session taint stays armed), or complete local work without this call. Ticket ${token} expires after a few prompts.`
+    : "Recovery: (1) ask the user to explicitly confirm this exact outbound step in their next reply to grant a single-use call ruling, or (2) complete local edits and tests without sending data externally.";
   if (id === "taint-injection-egress") {
     return `${id}: suspected prompt injection from ${summarizeSources(injection)} before ${sink.label}. ${recovery}`;
   }
@@ -882,6 +1020,9 @@ export class TaintMonitor {
   private maxSecretTurn = -1;
   private maxInjectionTurn = -1;
   private consumedRulings = new Set<string>();
+  private pendingHolds = new Map<string, PendingHold>();
+  private readonly secretSalt = randomBytes(16).toString("hex");
+  private secretHashes = new Set<string>();
   private heldCount = 0;
   private warnedCount = 0;
   private declassifiedCount = 0;
@@ -900,6 +1041,8 @@ export class TaintMonitor {
     this.maxSecretTurn = -1;
     this.maxInjectionTurn = -1;
     this.consumedRulings.clear();
+    this.pendingHolds.clear();
+    this.secretHashes.clear();
     this.heldCount = 0;
     this.warnedCount = 0;
     this.declassifiedCount = 0;
@@ -911,6 +1054,10 @@ export class TaintMonitor {
     if (typeof promptText !== "string" || !promptText.trim()) return;
     this.promptTurn++;
     this.latestPrompt = promptText.trim();
+    // Pending-hold tickets expire after a few prompts: expiry fails closed (the call stays held, no auto-allow).
+    for (const [token, hold] of this.pendingHolds) {
+      if (this.promptTurn - hold.turn > 3) this.pendingHolds.delete(token);
+    }
   }
 
   /** Gate 2: admit a completed tool result into the partial session taint lattice. */
@@ -932,6 +1079,12 @@ export class TaintMonitor {
       });
     }
     if (classified.secret) {
+      if (input.outputText && !input.outputMasked) {
+        for (const value of partitionSecrets(findSecrets(input.outputText), input.outputText).real) {
+          if (this.secretHashes.size >= 512) this.secretHashes.delete(this.secretHashes.values().next().value!);
+          this.secretHashes.add(hashSecret(this.secretSalt, value));
+        }
+      }
       secretAdded = true;
       this.secretCount++;
       this.maxSecretTurn = Math.max(this.maxSecretTurn, this.promptTurn);
@@ -970,6 +1123,15 @@ export class TaintMonitor {
     if (!config.enabled) return { decision: "allow", hold: false, sources: [] };
     const sink = classifyTaintSink({ tool, input, cwd, allowHosts: config.allowHosts, ephemeralRoots, hostPaths });
     if (!sink) return { decision: "allow", hold: false, sources: [] };
+    // Relevance gate: an external write whose own payload is inspectable and carries no live credential, to a
+    // non-persistence target, cannot carry tainted bytes — allow it whatever the session read (2026-12-21 incident).
+    if (sink.kind === "external-write") {
+      let bearing = sink.bearing ?? "unverifiable";
+      if (isFileWriteTool(tool)) bearing = payloadBearing(writePayloadOf(input), this.secretHashes, this.secretSalt);
+      if (bearing === "clear" && !sink.persistence) return { decision: "allow", hold: false, sources: [] };
+      sink.bearing = bearing;
+    }
+    const token = holdTokenFor(sink.kind, sink.target, input);
 
     const exempt = new Set(exemptRules);
     const hasUntrusted = this.untrustedCount > 0;
@@ -978,42 +1140,47 @@ export class TaintMonitor {
 
     // Rule 1: suspected prompt injection blocks every egress/mutation sink until user confirms.
     if (hasInjection && config.holdInjectionEgress && !exempt.has("taint-injection-egress")) {
-      if (this.tryConsumeRuling(sink, this.maxInjectionTurn)) {
-        return { decision: "allow", hold: false, sink, sources: this.injectionSources.map(s => s.label), rulingApplied: true };
+      if (this.tryConsumeRuling(sink, this.maxInjectionTurn, token, "taint-injection-egress")) {
+        return { decision: "allow", hold: false, id: "taint-injection-egress", sink, sources: this.injectionSources.map(s => s.label), rulingApplied: true };
       }
+      this.registerPending(sink, token, "taint-injection-egress");
       return {
         decision: "hold",
         hold: true,
         id: "taint-injection-egress",
         label: `prompt-injection taint before ${sink.label}`,
-        reason: formatHoldReason("taint-injection-egress", sink, this.untrustedSources, this.secretSources, this.injectionSources),
+        reason: formatHoldReason("taint-injection-egress", sink, this.untrustedSources, this.secretSources, this.injectionSources, token),
         sink,
         sources: this.injectionSources.map(s => s.label),
         jevDeclassifiable: false,
+        holdToken: token,
       };
     }
 
     // Rule 2: Lethal Trifecta (untrusted + secret -> any egress/mutation sink).
     if (hasUntrusted && hasSecret && config.holdTrifecta && !exempt.has("taint-lethal-trifecta")) {
       const taintTurn = Math.max(this.maxUntrustedTurn, this.maxSecretTurn);
-      if (this.tryConsumeRuling(sink, taintTurn)) {
+      if (this.tryConsumeRuling(sink, taintTurn, token, "taint-lethal-trifecta")) {
         return {
           decision: "allow",
           hold: false,
+          id: "taint-lethal-trifecta",
           sink,
           sources: [...this.untrustedSources.map(s => s.label), ...this.secretSources.map(s => s.label)],
           rulingApplied: true,
         };
       }
+      this.registerPending(sink, token, "taint-lethal-trifecta");
       return {
         decision: "hold",
         hold: true,
         id: "taint-lethal-trifecta",
         label: `untrusted + secret taint before ${sink.label}`,
-        reason: formatHoldReason("taint-lethal-trifecta", sink, this.untrustedSources, this.secretSources, this.injectionSources),
+        reason: formatHoldReason("taint-lethal-trifecta", sink, this.untrustedSources, this.secretSources, this.injectionSources, token),
         sink,
         sources: [...this.untrustedSources.map(s => s.label), ...this.secretSources.map(s => s.label)],
         jevDeclassifiable: isJevDeclassifiableSink(sink.kind),
+        holdToken: token,
       };
     }
 
@@ -1024,18 +1191,20 @@ export class TaintMonitor {
       && (sink.kind === "http-exfil" || sink.kind === "pkg-publish" || sink.kind === "external-write")
       && !exempt.has("taint-secret-egress")
     ) {
-      if (this.tryConsumeRuling(sink, this.maxSecretTurn)) {
-        return { decision: "allow", hold: false, sink, sources: this.secretSources.map(s => s.label), rulingApplied: true };
+      if (this.tryConsumeRuling(sink, this.maxSecretTurn, token, "taint-secret-egress")) {
+        return { decision: "allow", hold: false, id: "taint-secret-egress", sink, sources: this.secretSources.map(s => s.label), rulingApplied: true };
       }
+      this.registerPending(sink, token, "taint-secret-egress");
       return {
         decision: "hold",
         hold: true,
         id: "taint-secret-egress",
         label: `secret taint before ${sink.label}`,
-        reason: formatHoldReason("taint-secret-egress", sink, this.untrustedSources, this.secretSources, this.injectionSources),
+        reason: formatHoldReason("taint-secret-egress", sink, this.untrustedSources, this.secretSources, this.injectionSources, token),
         sink,
         sources: this.secretSources.map(s => s.label),
         jevDeclassifiable: false,
+        holdToken: token,
       };
     }
 
@@ -1094,6 +1263,7 @@ export class TaintMonitor {
       warnedCount: this.warnedCount,
       declassifiedCount: this.declassifiedCount,
       rulingsGranted: this.rulingsGranted,
+      pendingHolds: [...this.pendingHolds.values()],
       sources: {
         untrusted: [...this.untrustedSources],
         secret: [...this.secretSources],
@@ -1107,12 +1277,32 @@ export class TaintMonitor {
     list.push(event);
   }
 
-  private tryConsumeRuling(sink: TaintSinkClassification, maxTaintedTurn: number): boolean {
-    // Only a user prompt arriving strictly after the tainting turn can grant a single-use call ruling.
+  private registerPending(sink: TaintSinkClassification, token: string, id: TaintRuleId): void {
+    if (this.pendingHolds.has(token)) return;
+    if (this.pendingHolds.size >= 16) this.pendingHolds.delete(this.pendingHolds.keys().next().value!);
+    this.pendingHolds.set(token, {
+      token, kind: sink.kind, ...(sink.target ? { target: sink.target } : {}), label: sink.label, id, turn: this.promptTurn,
+    });
+  }
+
+  private tryConsumeRuling(sink: TaintSinkClassification, maxTaintedTurn: number, token: string, ruleId: TaintRuleId): boolean {
+    // Only a user prompt arriving strictly after the tainting turn (and after the hold was surfaced) can release a call.
     if (this.promptTurn <= maxTaintedTurn) return false;
-    const key = `${this.promptTurn}:${sink.kind}`;
+    const pending = this.pendingHolds.get(token);
+    if (!pending || pending.kind !== sink.kind || pending.target !== sink.target) return false;
+    if (this.promptTurn <= pending.turn) return false;
+    const prompt = this.latestPrompt.trim();
+    const tokenMentioned = new RegExp(`(?:^|[^a-z0-9])${token}(?:$|[^a-z0-9])`, "i").test(prompt);
+    // Injection egress needs the explicit ticket token; a bare affirmation is never enough for it.
+    if (ruleId === "taint-injection-egress" && !tokenMentioned) return false;
+    const bare = this.pendingHolds.size === 1 && isBareAffirmation(prompt);
+    if (!tokenMentioned && !bare) {
+      // Verb-noun prompts ("git push origin main") still release the exact pending call they name, once.
+      if (!promptAuthorizesSink(prompt, sink)) return false;
+    }
+    this.pendingHolds.delete(token);
+    const key = `${this.promptTurn}:${sink.kind}:${token}`;
     if (this.consumedRulings.has(key)) return false;
-    if (!promptAuthorizesSink(this.latestPrompt, sink)) return false;
     this.consumedRulings.add(key);
     this.rulingsGranted++;
     return true;
@@ -1131,6 +1321,7 @@ export function formatTaintStatus(snapshot: TaintSnapshot): string {
   if (snapshot.warnedCount > 0) actions.push(`${snapshot.warnedCount} warned`);
   if (snapshot.rulingsGranted > 0) actions.push(`${snapshot.rulingsGranted} user ruling${snapshot.rulingsGranted === 1 ? "" : "s"}`);
 
+  for (const hold of snapshot.pendingHolds ?? []) actions.push(`pending hold ${hold.token} (reply "confirm ${hold.token}")`);
   if (axes.length === 0 && actions.length === 0) return "Taint: clean.";
   const left = axes.length ? axes.join(", ") : "clean";
   return actions.length ? `Taint: ${left} · ${actions.join(" · ")}.` : `Taint: ${left}.`;
