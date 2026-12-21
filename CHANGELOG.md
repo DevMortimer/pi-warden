@@ -8,6 +8,12 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.9
+
+### Fixed
+
+- **Automatic CPU fallback when the first ONNX inference fails:** a Warden-S1 ONNX provider that creates all three sessions and then fails its first inference (`80070057` in MatMul on Windows DirectML, the same shape on a Linux CUDA host) now heals itself. The worker releases the sessions, creates all three on the next resolved candidate (CPU), retries that one inference once, and records the swap (`dml -> cpu`, with the error) as one log line and as `provider_fallback` in the daemon stats. `PI_WARDEN_ONNX_PROVIDERS=cpu` and an explicit provider list still yield a single candidate, so neither falls back, and a failing retry is reported without a second swap.
+
 ## 2.21.8
 
 ### Fixed
