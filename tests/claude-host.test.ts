@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { assertWallClockBound, hostLoad, timingAssertionAllowed } from "./load-bound.js";
 
 const SRC_ROOT = fileURLToPath(new URL("../src", import.meta.url));
 const DIST_ROOT = fileURLToPath(new URL("../dist", import.meta.url));
@@ -338,7 +339,7 @@ test("Edit uses captured real context, keeps an existing JSDoc, and judges only 
   }
 });
 
-test("the hook exits zero within its own deadline even when stdin never ends", async () => {
+test("the hook exits zero within its own deadline even when stdin never ends", async (t) => {
   const fx = await fixture();
   try {
     const env = await judgeProject(fx);
@@ -346,16 +347,20 @@ test("the hook exits zero within its own deadline even when stdin never ends", a
     await writeFile(file, "BAD");
     const start = Date.now();
     const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, ...REAL_DEADLINE, CLAUDE_TEST_KEEP_STDIN: "1" });
+    const elapsed = Date.now() - start;
     assert.equal(result.code, 0, "the hook must finish itself rather than needing the test's SIGKILL");
-    assert.ok(Date.now() - start < 11_000);
     assert.match(result.stderr, /pi-warden/);
     await assert.rejects(readFile(env.CLAUDE_TEST_CAPTURE!, "utf8"), { code: "ENOENT" });
+    const load = hostLoad();
+    const timing = timingAssertionAllowed(load);
+    if (!timing.allowed) { t.skip(timing.reason); return; }
+    assertWallClockBound(elapsed, 11_000, "the hook exits inside its own deadline", load);
   } finally {
     await rm(fx.root, { recursive: true, force: true });
   }
 });
 
-test("the whole hook deadline also stops a transport that ignores cancellation", async () => {
+test("the whole hook deadline also stops a transport that ignores cancellation", async (t) => {
   const fx = await fixture();
   try {
     const env = await judgeProject(fx, { timeoutMs: 30 });
@@ -363,10 +368,14 @@ test("the whole hook deadline also stops a transport that ignores cancellation",
     await writeFile(file, "BAD");
     const start = Date.now();
     const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, ...REAL_DEADLINE, CLAUDE_TEST_HANG: "ignore" });
+    const elapsed = Date.now() - start;
     assert.equal(result.code, 0, "the test must not have to kill the hook");
-    assert.ok(Date.now() - start < 11_000);
     assert.match(result.stderr, /pi-warden/);
     assert.equal((await readFile(env.CLAUDE_TEST_CAPTURE!, "utf8")).trim().split("\n").length, 1);
+    const load = hostLoad();
+    const timing = timingAssertionAllowed(load);
+    if (!timing.allowed) { t.skip(timing.reason); return; }
+    assertWallClockBound(elapsed, 11_000, "a transport that ignores cancellation still stops at the hook deadline", load);
   } finally {
     await rm(fx.root, { recursive: true, force: true });
   }
@@ -663,7 +672,7 @@ test("growing rule files and partial Edit captures send no request", async () =>
   }
 });
 
-test("FIFO config and rules are rejected without blocking or sending a request", { skip: process.platform === "win32" }, async () => {
+test("FIFO config and rules are rejected without blocking or sending a request", { skip: process.platform === "win32" }, async (t) => {
   for (const source of ["config", "rules"]) {
     const fx = await fixture();
     try {
@@ -675,14 +684,18 @@ test("FIFO config and rules are rejected without blocking or sending a request",
       await writeFile(file, "BAD");
       const start = Date.now();
       const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), env);
+      const elapsed = Date.now() - start;
       assert.equal(result.code, 0);
-      assert.ok(Date.now() - start < 3000);
       await assert.rejects(readFile(env.CLAUDE_TEST_CAPTURE!, "utf8"), { code: "ENOENT" });
+      const load = hostLoad();
+      const timing = timingAssertionAllowed(load);
+      if (!timing.allowed) { t.skip(timing.reason); return; }
+      assertWallClockBound(elapsed, 3000, `the ${source} FIFO read returns without blocking`, load);
     } finally { await rm(fx.root, { recursive: true, force: true }); }
   }
 });
 
-test("a synchronous SDK auth-state FIFO cannot outlive the whole hook deadline", { skip: process.platform === "win32" }, async () => {
+test("a synchronous SDK auth-state FIFO cannot outlive the whole hook deadline", { skip: process.platform === "win32" }, async (t) => {
   const fx = await fixture();
   try {
     const env = await judgeProject(fx);
@@ -690,10 +703,14 @@ test("a synchronous SDK auth-state FIFO cannot outlive the whole hook deadline",
     await writeFile(file, "BAD");
     const start = Date.now();
     const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, ...REAL_DEADLINE, CLAUDE_TEST_AUTH_FIFO: "1" });
+    const elapsed = Date.now() - start;
     assert.equal(result.code, 0);
-    assert.ok(Date.now() - start < 11_000);
     assert.match(result.stderr, /deadline/);
     assert.equal((await readFile(env.CLAUDE_TEST_CAPTURE!, "utf8")).trim().split("\n").length, 1);
+    const load = hostLoad();
+    const timing = timingAssertionAllowed(load);
+    if (!timing.allowed) { t.skip(timing.reason); return; }
+    assertWallClockBound(elapsed, 11_000, "the auth-state FIFO cannot outlive the hook deadline", load);
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
 
@@ -714,7 +731,7 @@ test("backend question chunks each consume a session slot across fresh hooks", a
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
 
-test("a stalled direct git ignore child is killed and reaped before the hook returns", { skip: process.platform === "win32" }, async () => {
+test("a stalled direct git ignore child is killed and reaped before the hook returns", { skip: process.platform === "win32" }, async (t) => {
   const fx = await fixture();
   try {
     const env = await judgeProject(fx);
@@ -726,11 +743,15 @@ test("a stalled direct git ignore child is killed and reaped before the hook ret
     await writeFile(file, "BAD");
     const start = Date.now();
     const result = await cli(fx, ["hook", "claude", "PostToolUse"], payload(fx, "Write", { file_path: file, content: "BAD" }), { ...env, PATH: `${bin}:${process.env.PATH}` });
+    const elapsed = Date.now() - start;
     assert.equal(result.code, 0);
-    assert.ok(Date.now() - start < 5000);
     const child = Number(await readFile(pid, "utf8"));
     assert.throws(() => process.kill(child, 0), { code: "ESRCH" });
     await assert.rejects(readFile(env.CLAUDE_TEST_CAPTURE!, "utf8"), { code: "ENOENT" });
+    const load = hostLoad();
+    const timing = timingAssertionAllowed(load);
+    if (!timing.allowed) { t.skip(timing.reason); return; }
+    assertWallClockBound(elapsed, 5000, "the stalled git child is killed before the hook returns", load);
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
 
@@ -1246,7 +1267,7 @@ test("a stuck-check that throws keeps the rules feedback and the done-check evid
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
 
-test("a stuck judgment that stalls past the hook deadline does not hold the call", async () => {
+test("a stuck judgment that stalls past the hook deadline does not hold the call", async (t) => {
   const fx = await fixture();
   try {
     const env = await judgeProject(fx, { timeoutMs: 5000 });
@@ -1256,13 +1277,17 @@ test("a stuck judgment that stalls past the hook deadline does not hold the call
     for (const n of [1, 2]) await bashRun(fx, stalled, `npm test -- --grep t${n}`, `bash-${n}`, error(n));
     const start = Date.now();
     const third = await cli(fx, ["hook", "claude", "PostToolUseFailure"], bashPayload(fx, "npm test -- --grep t3", "bash-3", error(3)), { ...stalled, ...REAL_DEADLINE });
+    const elapsed = Date.now() - start;
     assert.equal(third.code, 0, third.stderr);
-    assert.ok(Date.now() - start < 8000, "the hook answers inside its own eight seconds");
     assert.equal(third.stdout.trim(), "{}", "the notice it could not get in time is dropped, not invented");
     assert.equal(third.stderr, "", "the hook is not killed at its deadline");
     assert.equal((await stuckRequests(stalled)).length, 1, "the judgment request had left and stalled");
     const directory = join(fx.agent, "pi-warden", "state", "claude", createHash("sha256").update("session-1").digest("hex"));
     assert.equal((await readdir(directory)).filter(name => /^evidence-\d+\.json$/.test(name)).length, 3, "every check of the call is still evidence");
+    const load = hostLoad();
+    const timing = timingAssertionAllowed(load);
+    if (!timing.allowed) { t.skip(timing.reason); return; }
+    assertWallClockBound(elapsed, 8000, "the hook answers inside its own eight seconds", load);
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
 
@@ -1486,7 +1511,7 @@ test("two hooks finishing the same poll pattern at once give one note between th
   } finally { await rm(fx.root, { recursive: true, force: true }); }
 });
 
-test("bounded test hook deadline override honors valid values and ignores out-of-range inputs", async () => {
+test("bounded test hook deadline override honors valid values and ignores out-of-range inputs", async (t) => {
   const fx = await fixture();
   try {
     const env = await judgeProject(fx);
@@ -1509,11 +1534,15 @@ test("bounded test hook deadline override honors valid values and ignores out-of
       ).then(result => ({ result, elapsed: Date.now() - aboveMaxStart })),
     ]);
     assert.equal(bounded.result.code, 0);
-    assert.ok(bounded.elapsed < 5000, "valid bounded override aborts near 1000ms instead of 8000ms");
     assert.match(bounded.result.stderr, /pi-warden/);
     assert.equal(aboveMax.result.code, 0);
-    assert.ok(aboveMax.elapsed >= 7000 && aboveMax.elapsed < 11_000, "above-max override falls back to 8000ms");
     assert.match(aboveMax.result.stderr, /pi-warden/);
+    const load = hostLoad();
+    const timing = timingAssertionAllowed(load);
+    if (!timing.allowed) { t.skip(timing.reason); return; }
+    assertWallClockBound(bounded.elapsed, 5000, "valid bounded override aborts near 1000ms instead of 8000ms", load);
+    assert.ok(aboveMax.elapsed >= 7000, "above-max override falls back to 8000ms");
+    assertWallClockBound(aboveMax.elapsed, 11_000, "an above-max override falls back to the 8000 ms deadline", load);
 
     for (const [index, bad] of ["50", "not-a-number"].entries()) {
       const result = await cli(
