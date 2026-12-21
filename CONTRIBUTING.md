@@ -11,6 +11,8 @@ Thank you. Complaints are as useful as code: a steer that annoyed you is calibra
 ## Change
 
 1. `npm run check` (typecheck, offline tests with a mocked transport, build). It must pass before and after your change. It installs the lockfile itself when `node_modules` is missing, so a fresh clone, a linked worktree, or a checkout copied to another machine needs only Node and npm; the install is bounded, and `PI_WARDEN_NO_AUTO_INSTALL=1` skips it and fails at once instead.
+
+   Two walls before a check. On a shared checkout whose local `main` has an unpushed merge commit, `carvel check <branch>` exits 1 trying to push `main`; pass `--base origin/main`. A Colab offload job whose VM is reaped at the 15m session cap reports exit 1 with no output; read the job log before calling it a failed check, then rerun with `--offload local` or split the job. Confirm every flag an order or proof names in `carvel <cmd> --help` (`carvel check` has no `--offload`).
 2. Behaviour changes come with tests in `tests/`. The fake judge in `tests/extension.test.ts` answers every question from `nextAnswers`, so a new question needs no network to test.
 3. Live scripts (`npm run test:live`, `scripts/*-cases.mjs`, `scripts/calibrate-action.mjs`) send billable requests to TypeSafe. Run them on purpose, with your own key, and paste the summary line in the PR when a change touches question wording or thresholds.
 4. Match the surrounding style: small functions, comments that say why, no restating the code.
