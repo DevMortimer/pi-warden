@@ -8,6 +8,12 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.11
+
+### Fixed
+
+- **Taint external writes are gated on payload relevance, and held calls carry a confirm ticket:** `external-write` holds only when the write's own payload can carry tainted bytes (a live credential is `carries`; shell expansion, heredoc, pipe, or file-read payloads are `unverifiable`) or the target is a sensitive/host-persistence path, so local writes in another checkout and payload-free mutations (`git rm`/`mv`, `mv`, `rm`, `mkdir`, `chmod`) are no longer held from unrelated reads. Every hold prints a short ticket token with the reply `confirm <token>`, which releases that exact call once without laundering session taint (a bare affirmation works only when exactly one hold is pending; injection egress always needs the token; tickets expire and fail closed). Containment now uses real paths, host parsing strips userinfo, redirect-following `curl -L` is treated as egress, and failed or empty external outputs no longer arm `untrusted` taint.
+
 ## 2.21.10
 
 ### Fixed

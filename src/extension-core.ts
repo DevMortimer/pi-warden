@@ -2666,7 +2666,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
           exemptRules: config.action.exemptRules,
         })
       : undefined;
-    const taintActive = taintCheck !== undefined && (taintCheck.decision === "hold" || taintCheck.decision === "warn");
+    const taintActive = taintCheck !== undefined && (taintCheck.decision === "hold" || taintCheck.decision === "warn" || taintCheck.rulingApplied === true);
     const subSinkOf = (sub: GuardedSubcall) => classifyTaintSink({
       tool: sub.tool,
       input: sub.input,
@@ -2854,7 +2854,16 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     const verdict = mergeSubcallVerdicts(subVerdicts, event.toolName);
     if (verdict.source === "skipped" && !taintActive) return;
     if (taintCheck && taintActive) {
-      if (taintCheck.decision === "hold") {
+      if (taintCheck.rulingApplied) {
+        verdict.patterns.push({
+          id: taintCheck.id ?? "taint-secret-egress",
+          severity: "risky",
+          label: `${taintCheck.label ?? taintCheck.sink?.label ?? "taint sink"} (released by your confirmation)`,
+        });
+        verdict.level = higher(verdict.level, "warn");
+        verdict.reasons.push(`${taintCheck.id ?? "taint"}: released by your confirmation (single-use ticket for this exact call; session taint stays armed)`);
+        if (verdict.source === "read-only" || verdict.source === "skipped") verdict.source = "pattern";
+      } else if (taintCheck.decision === "hold") {
         const hasHardPattern = verdict.patterns.some(hit => hit.severity === "destructive" || hit.severity === "deny");
         const declassified = taintCanDeclassify
           && verdict.level === "allow"
