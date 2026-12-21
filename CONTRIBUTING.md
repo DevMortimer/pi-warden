@@ -28,7 +28,7 @@ Thank you. Complaints are as useful as code: a steer that annoyed you is calibra
 
 - One change per commit, with a message that says what changed and why. No tool or AI attribution lines.
 - Keep a PR to one topic. Update the README or the matching `docs/` file in the same PR when behaviour or config changes.
-- The last commit on every PR is a version bump. It changes only `package.json`, `package-lock.json`, and `CHANGELOG.md`: keep `package-lock.json` in sync with `package.json`, move the release notes under `## X.Y.Z`, and leave `## Unreleased` at the top. Use `chore: version bump to X.Y.Z` as the commit message. If you are unsure which version to use, leave the bump out and say so in the PR; the maintainer adds the bump commit before merging.
+- The last commit on every PR is a version bump. It changes only `package.json`, `package-lock.json`, and `CHANGELOG.md`: keep `package-lock.json` in sync with `package.json`, move the release notes under `## X.Y.Z`, and leave `## Unreleased` at the top. Use `chore: version bump to X.Y.Z` as the commit message. If you are unsure which version to use, leave the bump out and say so in the PR; the maintainer adds the bump commit before merging. A bump-only PR is rejected: ship the code change and the bump together.
 - Do not push directly to `main`; land changes through a feature-branch pull request. Maintainers can install `scripts/pre-push-guard.sh` as `.git/hooks/pre-push` to block accidental direct pushes to `main` locally.
 - GitHub Actions runs the offline gate, PR release-bump validation, and package checks. Version tags prepare a draft GitHub release; npm publishing stays manual. See [CI and continuous delivery](docs/ci-cd.md) for checks and maintainer steps.
 

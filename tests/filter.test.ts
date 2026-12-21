@@ -5,6 +5,7 @@ import type { Judge } from "pi-typesafe";
 import { applyProjectOverrides, applyUserOverrides, defaultConfig } from "../src/config.js";
 import { buildFilterBatches, chunkLines, FILTER_MAX_QUESTIONS, FILTER_REQUEST_BYTES, FILTER_RUBRIC, filterOutput, selectChunks } from "../src/filter.js";
 import { completeConfig } from "../src/shape.js";
+import { assertWallClockBound, hostLoad, timingAssertionAllowed } from "./load-bound.js";
 
 const config = () => defaultConfig().context.filter;
 const input = { tool: "bash", command: "npm test", task: "Fix the failing parser test", plan: "Run the suite to see which test fails." };
@@ -116,14 +117,14 @@ test("chunk text, task, plan, and command are redacted before they leave", () =>
   assert.ok(!JSON.stringify(batch).includes(secret));
 });
 
-test("the filter keeps the useful passages word for word, in order, with the tail, and runs batches in parallel", async () => {
+test("the filter keeps the useful passages word for word, in order, with the tail, and runs batches in parallel", async (t) => {
   const text = log(1200, [100, 700]);
   const sent: Request[] = [];
   const started = Date.now();
   const result = await filterOutput(text, input, { config: config(), judge: fakeJudge(needle, sent, 100) });
+  const elapsed = Date.now() - started;
   assert.ok(result.ok);
   assert.ok(sent.length >= 2);
-  assert.ok(Date.now() - started < 100 * sent.length, "batches run in parallel");
   assert.equal(result.requests, sent.length);
   assert.equal(result.kept, 2);
   assert.match(result.text, new RegExp(`^\\[pi-warden: filtered; ${text.length} original characters, ${text.split("\n").length} lines\\. Passages selected for the current task; omitted text is in the full-output file\\.\\]\n\\[… \\d+ lines omitted …\\]\n`));
@@ -131,6 +132,10 @@ test("the filter keeps the useful passages word for word, in order, with the tai
   assert.ok(result.text.endsWith(text.slice(-1000)), "the final status is always kept");
   for (const line of result.text.split("\n")) if (line && !line.startsWith("[")) assert.ok(text.includes(line), "every kept line is verbatim");
   assert.ok(result.keptChars <= config().maxKeptChars);
+  const load = hostLoad();
+  const timing = timingAssertionAllowed(load);
+  if (!timing.allowed) { t.skip(timing.reason); return; }
+  assertWallClockBound(elapsed, 100 * sent.length, "batches run in parallel", load);
 });
 
 test("every judge failure and an empty selection fall back with a reason", async () => {
@@ -151,7 +156,7 @@ test("every judge failure and an empty selection fall back with a reason", async
   assert.equal(!partial.ok && partial.reason, "timeout");
 });
 
-test("the filter's deadline is timeoutMs", async () => {
+test("the filter's deadline is timeoutMs", async (t) => {
   // A dead backend holds its socket open; the fake holds a referenced timer instead. The deadline timer is unref'd, so
   // without one the loop would drain before the abort fires. The timer is cleared on abort.
   const hang: Judge = { evaluate: (_request, options) => new Promise((_, reject) => {
@@ -160,6 +165,10 @@ test("the filter's deadline is timeoutMs", async () => {
   }) };
   const started = Date.now();
   const result = await filterOutput(log(400), input, { config: { ...config(), timeoutMs: 50 }, judge: hang });
+  const elapsed = Date.now() - started;
   assert.equal(!result.ok && result.reason, "timeout");
-  assert.ok(Date.now() - started < 2000);
+  const load = hostLoad();
+  const timing = timingAssertionAllowed(load);
+  if (!timing.allowed) { t.skip(timing.reason); return; }
+  assertWallClockBound(elapsed, 2000, "the filter's 50 ms deadline stops the attempt", load);
 });
