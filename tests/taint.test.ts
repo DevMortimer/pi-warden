@@ -355,6 +355,25 @@ test("APPA Theorem 6 single-use call-scoped user ruling requires post-taint non-
   assert.equal(otherCurl.decision, "hold");
 });
 
+test("a queued reply advances the prompt turn, so the run's own pre-taint confirmation cannot release a post-taint call", () => {
+  const config = defaultConfig().taint;
+  const monitor = new TaintMonitor();
+  // The running prompt asked for the push before the taint arrived: it cannot pre-approve the sink.
+  monitor.noteUserPrompt("fetch docs, check .env, and git push origin main");
+  monitor.observeResult({ tool: "tiny_fetch", input: { url: "https://docs.example.org" }, cwd: CWD, failed: false, outputText: "ok" });
+  monitor.observeResult({ tool: "read", input: { path: ".env" }, cwd: CWD, failed: false, outputText: "KEY=val" });
+  const push = { tool: "bash", input: { command: "git push origin main" }, cwd: CWD, config, ephemeralRoots: EPHEMERAL };
+  assert.equal(monitor.checkSink(push).decision, "hold", "a pre-taint prompt in the same turn cannot release the call");
+
+  // The operator's queued reply is admitted without before_agent_start; noting it as a new prompt turn is what lets the
+  // held ticket release this exact call once.
+  monitor.noteUserPrompt("yes, git push origin main");
+  const released = monitor.checkSink(push);
+  assert.equal(released.decision, "allow");
+  assert.equal(released.rulingApplied, true);
+  assert.equal(monitor.checkSink(push).decision, "hold", "the ruling is single-use");
+});
+
 test("Helper classifiers, exemptRules, and formatTaintStatus", () => {
   assert.equal(isJevDeclassifiableSink("git-push"), true);
   assert.equal(isJevDeclassifiableSink("gh-mutate"), true);
