@@ -8,6 +8,12 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.10
+
+### Fixed
+
+- **Self-bootstrapping `npm run check` on a bare checkout:** a checkout with no `node_modules` (a fresh clone, a linked worktree, or a copy on another machine with its own `HOME` and no npm cache) installs the lockfile itself with `npm ci` instead of failing on `tsc: not found`. That install is bounded to ten minutes, a hung or failed install stops the run with one line naming `PI_WARDEN_NO_AUTO_INSTALL=1` and how to keep the run on the local machine, and an install that exits 0 but leaves no devDependencies (a production-only install) is reported the same way.
+
 ## 2.21.9
 
 ### Fixed
