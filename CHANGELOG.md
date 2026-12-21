@@ -6,6 +6,10 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 ## Unreleased
 
+<!-- Empty. Next release starts here. -->
+
+## 2.21.12
+
 ### Fixed
 
 - **A queued operator reply advances the taint ruling turn:** a steer, follow-up, or reply admitted at `message_start` while a run is still finishing now advances the same per-prompt state as `before_agent_start`. Answering "yes, git push" to a held call grants its single-use ruling and no false restatement warning fires; an extension-injected prompt still advances nothing.
