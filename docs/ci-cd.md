@@ -60,9 +60,10 @@ retrying; a maintainer must resolve the existing draft explicitly.
 Keep the existing manual npm publication process:
 
 1. Put feature and fix notes under `## Unreleased` during development.
-2. Make the last commit on the PR the version bump: change only `package.json`
-   and `CHANGELOG.md`, move the notes under `## X.Y.Z`, and leave `## Unreleased`
-   at the top. Use `chore: version bump to X.Y.Z` as the commit message.
+2. Make the last commit on the PR the version bump: change only `package.json`,
+   `package-lock.json`, and `CHANGELOG.md`, move the notes under `## X.Y.Z`, and
+   leave `## Unreleased` at the top. Use `chore: version bump to X.Y.Z` as the
+   commit message.
 3. After approval and passing CI, squash-merge the PR on GitHub. If `main` gained
    a version bump during development, update the branch and give this change its
    own version before merging.
