@@ -12,7 +12,9 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 ## Unreleased
 
-<!-- Empty. Next release starts here. -->
+### Fixed
+
+- **Load-aware wall-clock bounds in the test suite:** Behavioral timing assertions (Claude hook FIFO reads, a stalled git child, the hook deadlines, the Warden-S1 >64 KiB mock-weights eval, and the filter/conscience concurrency checks) now scale their second-budgets by the host's one-minute load average over its CPU count instead of failing a saturated host; past 8x load the test records the measured load and skips, and an idle host keeps every strict bound.
 
 
 ## 2.21.6

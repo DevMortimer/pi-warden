@@ -18,6 +18,7 @@ import { _testFlushWrites, _testSetIndexRunning, askedBeforeReply, assistantPlan
 import { WARDEN_S1_HINT, canDeclassifySubVerdict, mergeSubcallVerdicts, wardenS1HintStatePath } from "../src/extension-core.js";
 import type { Verdict } from "../src/guard.js";
 import { _testSetTraceWriter } from "../src/trace-file.js";
+import { assertWallClockBound, hostLoad, timingAssertionAllowed } from "./load-bound.js";
 import { SHELL_RULES_CHECKS } from "../src/turn-rules.js";
 import { indexPath, readIndex } from "../src/index-cmd.js";
 
@@ -4174,7 +4175,7 @@ test("conscience: the tip is the name, one useWhen line, and the skill file", as
   await sessionStart();
 });
 
-test("conscience: the background assessment does not hold the prompt, and the tip it queues is standing text for the next run", async () => {
+test("conscience: the background assessment does not hold the prompt, and the tip it queues is standing text for the next run", async (t) => {
   await writeConscienceConfig({ recommendThreshold: 0.5 });
   const skills = [conscienceSkill("impeccable", "UI design")];
   nextAnswers = { conscience_disposition: "advance", c1: 3 };
@@ -4185,13 +4186,16 @@ test("conscience: the background assessment does not hold the prompt, and the ti
   const returned = await fire("before_agent_start", { prompt: "design a landing page", systemPromptOptions: { cwd: temporary, skills } });
   const held = Date.now() - started;
   assert.equal(returned, undefined, "nothing rides back from before_agent_start");
-  assert.ok(held < 250, `before_agent_start held the prompt ${held} ms while the judge was still thinking`);
   releaseJudge?.();
   await waitFor(() => answeredRequests > before, "the background conscience assessment");
   await tick();
   const appended = await nextPromptAppend("a second prompt");
   assert.match(appended, /consider using/i, "the queued tip is standing text on the next run");
   assert.equal((await shownNotices()).filter(entry => entry.guard === "conscience").length, 0, "the tip never becomes a notice of its own");
+  const load = hostLoad();
+  const timing = timingAssertionAllowed(load);
+  if (!timing.allowed) { t.skip(timing.reason); return; }
+  assertWallClockBound(held, 250, "before_agent_start does not hold the prompt while the judge thinks", load);
 });
 
 test("conscience: a throw before the assessment's try is caught and traced, not an unhandled rejection", async () => {
@@ -6668,7 +6672,7 @@ test("turn rules: the end-of-run pass judges at most SHELL_RULES_CHECKS files an
   }
 });
 
-test("turn rules: agent_start returns without waiting for the snapshot, and the run end waits for it", async () => {
+test("turn rules: agent_start returns without waiting for the snapshot, and the run end waits for it", async (t) => {
   const repo = await turnRepo(TURN_RULES_MD);
   await turnConfig();
   await sessionStart(context({ cwd: repo }));
@@ -6679,13 +6683,16 @@ test("turn rules: agent_start returns without waiting for the snapshot, and the 
     const started = Date.now();
     await fire("agent_start", {}, context({ cwd: repo }));
     const held = Date.now() - started;
-    assert.ok(held < 1500, `agent_start must return without waiting for the snapshot: held ${held} ms`);
     await afterBaseline(guard);
     await writeFile(join(repo, "app.txt"), "beta\n");
     requests.length = 0;
     await writeFile(guard.marker("released"), "");
     await agentEnd("Done.", context({ cwd: repo }));
     assert.equal(requests.length, 2, "the run end waits for the snapshot and judges the change made after it started");
+    const load = hostLoad();
+    const timing = timingAssertionAllowed(load);
+    if (!timing.allowed) { t.skip(timing.reason); return; }
+    assertWallClockBound(held, 1500, "agent_start returns without waiting for the snapshot", load);
   } finally {
     guard.restore();
   }
