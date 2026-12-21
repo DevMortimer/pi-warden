@@ -6,6 +6,10 @@
  * a global `tsc` without `@types/node`. Checking `node_modules/.bin/tsc` and `node_modules/tsx/package.json` up front
  * keeps installed checkouts on the fast path while auto-bootstrapping bare checkouts via `npm ci --no-audit --no-fund`.
  *
+ * The bootstrap install is bounded and assumes nothing about the checkout's machine: no warm npm cache, no
+ * particular `HOME`, and no reachable registry. When it fails or hangs, or when it succeeds but leaves no
+ * devDependencies (a production-only install), the run stops with one line naming the fix.
+ *
  * Set `PI_WARDEN_NO_AUTO_INSTALL=1` to fail with a clear `npm ci` message instead of installing automatically.
  */
 import { spawn } from "node:child_process";
@@ -16,6 +20,17 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NO_AUTO_INSTALL_ENV = "PI_WARDEN_NO_AUTO_INSTALL";
+
+/** Bounds the bootstrap `npm ci` so an unreachable registry on a remote host cannot hang the check. */
+export const DEFAULT_INSTALL_TIMEOUT_MS = 600_000;
+
+const INSTALL_FAILURE_HINT =
+  "[check] the bootstrap `npm ci` failed, so node_modules still lacks tsc/tsx. Set " +
+  `${NO_AUTO_INSTALL_ENV}=1 to fail here without installing, run \`npm ci\` yourself, or pin an offloaded run to this machine (\`--offload local\`).`;
+
+const INSTALL_INCOMPLETE_HINT =
+  "[check] `npm ci` exited 0 but node_modules still lacks tsc/tsx (a production-only install skips devDependencies). " +
+  `Run \`npm ci --include=dev\`, or set ${NO_AUTO_INSTALL_ENV}=1 to fail here without installing.`;
 
 const DISABLED_VALUES = new Set(["1", "true", "yes"]);
 
@@ -79,7 +94,7 @@ export function buildCheckPlan({
   return { ok: true, steps };
 }
 
-function runStep(step, { cwd, env, platform, stderr, onChild }) {
+function runStep(step, { cwd, env, platform, stderr, onChild, timeoutMs }) {
   return new Promise((resolveStep) => {
     // Node >=22 rejects spawning Windows `.cmd`/`.bat` directly without a shell (CVE-2024-27980).
     const useShell = platform === "win32" && /\.(?:cmd|bat)$/i.test(step.command);
@@ -92,12 +107,29 @@ function runStep(step, { cwd, env, platform, stderr, onChild }) {
     onChild(child);
 
     let settled = false;
+    let timeoutTimer = null;
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
       onChild(null);
       resolveStep(result);
     };
+
+    if (typeof timeoutMs === "number" && timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        const limit = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`;
+        stderr.write(`[check] ${step.label} exceeded ${limit}; stopped it\n`);
+        child.kill("SIGTERM");
+        // A child that ignores SIGTERM must not keep the check alive after this resolves.
+        const escalate = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, 5_000);
+        escalate.unref?.();
+        finish({ exitCode: 1, signal: null, timedOut: true });
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+    }
 
     child.on("error", (err) => {
       stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
@@ -120,6 +152,7 @@ export async function runCheck({
   nodeExecPath = process.execPath,
   platform = process.platform,
   stderr = process.stderr,
+  installTimeoutMs = DEFAULT_INSTALL_TIMEOUT_MS,
 } = {}) {
   const hasDeps = hasCheckDeps(rootDir, platform);
   const noAutoInstall = isAutoInstallDisabled(env[NO_AUTO_INSTALL_ENV]);
@@ -163,13 +196,21 @@ export async function runCheck({
         env,
         platform,
         stderr,
+        timeoutMs: step.label === "install" ? installTimeoutMs : undefined,
         onChild: (child) => {
           activeChild = child;
         },
       });
       if (result.signal !== null) return result;
       if (receivedSignal !== null) return { exitCode: null, signal: receivedSignal };
-      if (result.exitCode !== 0) return result;
+      if (result.exitCode !== 0 || result.timedOut === true) {
+        if (step.label === "install") stderr.write(`${INSTALL_FAILURE_HINT}\n`);
+        return { exitCode: result.exitCode ?? 1, signal: null };
+      }
+      if (step.label === "install" && !hasCheckDeps(rootDir, platform)) {
+        stderr.write(`${INSTALL_INCOMPLETE_HINT}\n`);
+        return { exitCode: 1, signal: null };
+      }
     }
     return { exitCode: 0, signal: null };
   } finally {

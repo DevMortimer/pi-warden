@@ -2,6 +2,8 @@
 
 export declare const NO_AUTO_INSTALL_ENV: "PI_WARDEN_NO_AUTO_INSTALL";
 
+export declare const DEFAULT_INSTALL_TIMEOUT_MS: number;
+
 export interface CheckStep {
   readonly label: string;
   readonly command: string;
@@ -26,6 +28,7 @@ export interface RunCheckOptions {
   readonly nodeExecPath?: string | undefined;
   readonly platform?: NodeJS.Platform | undefined;
   readonly stderr?: Pick<NodeJS.WriteStream, "write"> | undefined;
+  readonly installTimeoutMs?: number | undefined;
 }
 
 export interface RunCheckResult {
