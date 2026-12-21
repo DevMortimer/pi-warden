@@ -27,6 +27,8 @@ export interface OrtSessionLike {
     feeds: Record<string, OrtTensorLike>,
     fetches?: readonly string[],
   ): Promise<Record<string, OrtTensorLike>>;
+  /** Real ONNX Runtime sessions free native memory here; a stub may omit it. */
+  release?(): Promise<void>;
 }
 
 export interface OrtLike {
@@ -145,6 +147,7 @@ export interface DaemonStats {
   readonly runtime: "mlx" | "onnx";
   readonly activeExecutionProvider?: string;
   readonly intraOpNumThreads?: number;
+  readonly provider_fallback?: OnnxProviderFallback | null;
   readonly pid: number;
   readonly instance_id: string;
   readonly model: string;
@@ -948,14 +951,42 @@ function resolveOnnxProviderCandidates(params: {
   return [["cpu"]];
 }
 
+export type OnnxSessionKind = "embed" | "backbone" | "heads";
+
+/** The one provider swap a freshly created session set may take when its first inference fails. */
+export interface OnnxProviderFallback {
+  readonly from: string;
+  readonly to: string;
+  readonly error: string;
+  readonly at: string;
+}
+
+interface OnnxSessionSet {
+  readonly embedSession: OrtSessionLike;
+  readonly backboneSession: OrtSessionLike;
+  readonly headsSession: OrtSessionLike;
+}
+
+function describeOnnxError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.length > 400 ? `${message.slice(0, 400)}…` : message;
+}
+
+async function releaseOnnxSession(session: OrtSessionLike): Promise<void> {
+  try {
+    await session.release?.();
+  } catch {
+    // The old sessions are unreachable after the swap either way.
+  }
+}
+
 export class WardenS1OnnxBackend {
   readonly ort: OrtLike;
   readonly manifest: OnnxModelManifest;
   readonly tokenizer: ByteLevelBPETokenizer;
-  readonly embedSession: OrtSessionLike;
-  readonly backboneSession: OrtSessionLike;
-  readonly headsSession: OrtSessionLike;
-  readonly activeExecutionProvider: string;
+  embedSession: OrtSessionLike;
+  backboneSession: OrtSessionLike;
+  headsSession: OrtSessionLike;
   readonly intraOpNumThreads: number;
   readonly hiddenSize: number;
   readonly maxChunkLen: number;
@@ -969,6 +1000,19 @@ export class WardenS1OnnxBackend {
   readonly fullHeadDim: number;
   readonly scoreBins: number;
   readonly backboneOutputs: readonly string[];
+  /** The one provider swap already taken, or null while no inference has failed on an unproven graph. */
+  get providerFallback(): OnnxProviderFallback | null {
+    return this.fallback;
+  }
+  get activeExecutionProvider(): string {
+    return this.providerName;
+  }
+  private providerName: string;
+  private readonly providerCandidates: readonly (readonly string[])[];
+  private providerCandidateIndex: number;
+  private readonly sessionSetFactory: ((providers: readonly string[]) => Promise<OnnxSessionSet>) | undefined;
+  private readonly provenKinds = new Set<OnnxSessionKind>();
+  private fallback: OnnxProviderFallback | null = null;
 
   constructor(params: {
     ort: OrtLike;
@@ -979,6 +1023,9 @@ export class WardenS1OnnxBackend {
     headsSession: OrtSessionLike;
     activeExecutionProvider?: string;
     intraOpNumThreads?: number;
+    providerCandidates?: readonly (readonly string[])[];
+    providerCandidateIndex?: number;
+    sessionSetFactory?: (providers: readonly string[]) => Promise<OnnxSessionSet>;
   }) {
     this.ort = params.ort;
     this.manifest = params.manifest;
@@ -986,7 +1033,10 @@ export class WardenS1OnnxBackend {
     this.embedSession = params.embedSession;
     this.backboneSession = params.backboneSession;
     this.headsSession = params.headsSession;
-    this.activeExecutionProvider = params.activeExecutionProvider ?? "cpu";
+    this.providerName = params.activeExecutionProvider ?? "cpu";
+    this.providerCandidates = params.providerCandidates ?? [];
+    this.providerCandidateIndex = params.providerCandidateIndex ?? 0;
+    this.sessionSetFactory = params.sessionSetFactory;
     this.intraOpNumThreads = params.intraOpNumThreads ?? resolveOnnxThreads();
     const arch = params.manifest.architecture;
     this.hiddenSize = arch.hidden_size ?? HIDDEN_SIZE;
@@ -1024,9 +1074,7 @@ export class WardenS1OnnxBackend {
     const embedPath = join(params.modelDir, manifest.models.embed.onnx);
     const backbonePath = join(params.modelDir, manifest.models.backbone.onnx);
     const headsPath = join(params.modelDir, manifest.models.heads.onnx);
-    let lastErr: unknown;
-    for (let idx = 0; idx < candidates.length; idx++) {
-      const providers = candidates[idx]!;
+    const createSessionSet = async (providers: readonly string[]): Promise<OnnxSessionSet> => {
       // Cap OpenMP spin-threads and disable CPU BFC arena/mem-pattern so background prewarms stay polite and bounded in RSS.
       const opts = {
         executionProviders: providers,
@@ -1037,19 +1085,27 @@ export class WardenS1OnnxBackend {
         interOpNumThreads: 1,
         executionMode: "sequential",
       };
+      return {
+        embedSession: await ort.InferenceSession.create(embedPath, opts),
+        backboneSession: await ort.InferenceSession.create(backbonePath, opts),
+        headsSession: await ort.InferenceSession.create(headsPath, opts),
+      };
+    };
+    let lastErr: unknown;
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const providers = candidates[idx]!;
       try {
-        const embedSession = await ort.InferenceSession.create(embedPath, opts);
-        const backboneSession = await ort.InferenceSession.create(backbonePath, opts);
-        const headsSession = await ort.InferenceSession.create(headsPath, opts);
+        const sessions = await createSessionSet(providers);
         return new WardenS1OnnxBackend({
           ort,
           manifest,
           tokenizer,
-          embedSession,
-          backboneSession,
-          headsSession,
+          ...sessions,
           activeExecutionProvider: providers[0] ?? "cpu",
           intraOpNumThreads,
+          providerCandidates: candidates,
+          providerCandidateIndex: idx,
+          sessionSetFactory: createSessionSet,
         });
       } catch (err) {
         lastErr = err;
@@ -1057,6 +1113,63 @@ export class WardenS1OnnxBackend {
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
+  /**
+   * Every inference run goes through here. A graph that has not yet run once on the current provider
+   * may fail in a way that only inference shows (Windows DirectML 80070057 in MatMul), so that failure
+   * swaps the whole session set for the next candidate and retries the same run once, never in a loop.
+   */
+  async runSession(
+    kind: OnnxSessionKind,
+    feeds: Record<string, OrtTensorLike>,
+    fetches?: readonly string[],
+  ): Promise<Record<string, OrtTensorLike>> {
+    try {
+      const out = await this.sessionFor(kind).run(feeds, fetches);
+      this.provenKinds.add(kind);
+      return out;
+    } catch (err) {
+      if (this.provenKinds.has(kind) || this.fallback !== null) throw err;
+      if (!(await this.switchToNextProvider(err))) throw err;
+      const out = await this.sessionFor(kind).run(feeds, fetches);
+      this.provenKinds.add(kind);
+      return out;
+    }
+  }
+
+  private sessionFor(kind: OnnxSessionKind): OrtSessionLike {
+    if (kind === "embed") return this.embedSession;
+    if (kind === "backbone") return this.backboneSession;
+    return this.headsSession;
+  }
+
+  private async switchToNextProvider(err: unknown): Promise<boolean> {
+    const factory = this.sessionSetFactory;
+    const nextIndex = this.providerCandidateIndex + 1;
+    const nextProviders = this.providerCandidates[nextIndex];
+    if (!factory || !nextProviders) return false;
+    const from = this.providerName;
+    const to = nextProviders[0] ?? "cpu";
+    const error = describeOnnxError(err);
+    // Release the old set first: the weights cost a few hundred MiB and both sets never fit together.
+    await Promise.all([this.embedSession, this.backboneSession, this.headsSession].map(releaseOnnxSession));
+    let sessions: OnnxSessionSet;
+    try {
+      sessions = await factory(nextProviders);
+    } catch (createErr) {
+      // The old set is already gone: report both failures instead of leaving the swap half-done and unlogged.
+      process.stderr.write(`warden-s1 onnx provider fallback to ${to} failed: ${describeOnnxError(createErr)}\n`);
+      throw createErr;
+    }
+    this.embedSession = sessions.embedSession;
+    this.backboneSession = sessions.backboneSession;
+    this.headsSession = sessions.headsSession;
+    this.providerCandidateIndex = nextIndex;
+    this.providerName = to;
+    this.fallback = { from, to, error, at: new Date().toISOString() };
+    process.stderr.write(`warden-s1 onnx provider fallback: ${from} -> ${to} after the first inference failed: ${error}\n`);
+    return true;
   }
 
   initEmptyState(): OnnxState {
@@ -1119,7 +1232,7 @@ export class WardenS1OnnxBackend {
     const safeIds = ids.length > 0 ? ids : [0];
     const input = new this.ort.Tensor("int64", toBigInt64Array(safeIds), [1, safeIds.length]);
     try {
-      const res = await this.embedSession.run({ input_ids: input });
+      const res = await this.runSession("embed", { input_ids: input });
       return res.inputs_embeds!;
     } finally {
       disposeTensor(input);
@@ -1143,8 +1256,8 @@ export class WardenS1OnnxBackend {
     let outs: Record<string, OrtTensorLike>;
     try {
       outs = mutate
-        ? await this.backboneSession.run(feeds)
-        : await this.backboneSession.run(feeds, ["hidden_states"]);
+        ? await this.runSession("backbone", feeds)
+        : await this.runSession("backbone", feeds, ["hidden_states"]);
     } finally {
       disposeTensor(embeds);
       disposeTensor(posTensor);
@@ -1318,7 +1431,7 @@ export class WardenS1OnnxBackend {
     const qTensor = new this.ort.Tensor("float32", qMat, [numQ, this.hiddenSize]);
     let headsOut: Record<string, OrtTensorLike>;
     try {
-      headsOut = await this.headsSession.run({
+      headsOut = await this.runSession("heads", {
         query_repr: qTensor,
         chunk_reprs: chunkReprs,
         choice_query_repr: cQTensor,
@@ -2377,7 +2490,7 @@ export class WardenS1OnnxEngine {
     const dummyMask = new this.backend.ort.Tensor("float32", new Float32Array([1, 1]), [1, 2]);
     let out: Record<string, OrtTensorLike> | undefined;
     try {
-      out = await this.backend.headsSession.run({
+      out = await this.backend.runSession("heads", {
         query_repr: dummyQ,
         chunk_reprs: chunkReprs,
         choice_query_repr: dummyQ,
@@ -2806,6 +2919,7 @@ export class WardenS1OnnxEngine {
       status: "ok",
       runtime: "onnx",
       activeExecutionProvider: this.backend.activeExecutionProvider,
+      provider_fallback: this.backend.providerFallback,
       intraOpNumThreads: this.backend.intraOpNumThreads,
       pid: process.pid,
       instance_id: this.instanceId,

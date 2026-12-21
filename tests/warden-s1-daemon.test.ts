@@ -53,6 +53,91 @@ async function waitUntil(predicate: () => boolean, timeoutMs: number, pollMs = 5
   return predicate();
 }
 
+interface OnnxStubFixture {
+  readonly modelDir: string;
+  readonly ortPath: string;
+  readonly creates: () => Array<{ model: string; eps: string[] }>;
+  readonly runs: () => Array<{ model: string; gpu: boolean; released?: boolean }>;
+}
+
+/** A model dir plus an ORT stub whose backbone graph throws on GPU, always, or never; every create, run and release is logged. */
+function makeOnnxRunFixture(dir: string, failBackbone: "gpu" | "always" | "never" = "gpu"): OnnxStubFixture {
+  const modelDir = join(dir, "model");
+  mkdirSync(modelDir, { recursive: true });
+  writeFileSync(
+    join(modelDir, "onnx_manifest.json"),
+    JSON.stringify({
+      architecture: { hidden_size: 4 },
+      models: {
+        embed: { onnx: "embed.onnx" },
+        backbone: { onnx: "backbone.onnx", outputs: ["hidden"] },
+        heads: { onnx: "heads.onnx" },
+      },
+      auxiliary: { tokenizer: "tokenizer.json" },
+    }),
+  );
+  writeFileSync(join(modelDir, "tokenizer.json"), JSON.stringify({ model: { vocab: { a: 0 }, merges: [] } }));
+  const createsPath = join(dir, "creates.json");
+  const runsPath = join(dir, "runs.json");
+  writeFileSync(createsPath, "");
+  writeFileSync(runsPath, "");
+  const failExpr = failBackbone === "always" ? "true" : failBackbone === "gpu" ? "gpu" : "false";
+  const ortPath = join(dir, `ort-run-${failBackbone}.mjs`);
+  writeFileSync(
+    ortPath,
+    [
+      `import { appendFileSync } from "node:fs";`,
+      `import { basename } from "node:path";`,
+      `export class Tensor { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; } }`,
+      `export const InferenceSession = {`,
+      `  async create(modelPath, opts) {`,
+      `    const model = basename(modelPath);`,
+      `    const gpu = opts.executionProviders.some((ep) => ep !== "cpu");`,
+      `    appendFileSync(${JSON.stringify(createsPath)}, JSON.stringify({ model, eps: opts.executionProviders }) + "\\n");`,
+      `    return {`,
+      `      async release() { appendFileSync(${JSON.stringify(runsPath)}, JSON.stringify({ model, gpu, released: true }) + "\\n"); },`,
+      `      async run(feeds) {`,
+      `        appendFileSync(${JSON.stringify(runsPath)}, JSON.stringify({ model, gpu }) + "\\n");`,
+      `        if (model === "backbone.onnx" && (${failExpr})) {`,
+      `          throw new Error("Non-zero status code returned while running MatMul node. Name:'/layers.1/attn/MatMul' Status Message: 80070057 The parameter is incorrect.");`,
+      `        }`,
+      `        if (model === "embed.onnx") {`,
+      `          const seqLen = feeds.input_ids ? Array.from(feeds.input_ids.data).length : 1;`,
+      `          return { inputs_embeds: new Tensor("float32", new Float32Array(seqLen * 4), [1, seqLen, 4]) };`,
+      `        }`,
+      `        return {};`,
+      `      },`,
+      `    };`,
+      `  },`,
+      `};`,
+    ].join("\n"),
+  );
+  const readLog = <T>(path: string): T[] =>
+    readFileSync(path, "utf8")
+      .split("\n")
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line) as T);
+  return {
+    modelDir,
+    ortPath,
+    creates: () => readLog<{ model: string; eps: string[] }>(createsPath),
+    runs: () => readLog<{ model: string; gpu: boolean; released?: boolean }>(runsPath),
+  };
+}
+
+/** Collects what the worker writes to stderr for the duration of a test. */
+function captureStderr(): { lines: string[]; restore: () => void } {
+  const original = process.stderr.write;
+  const lines: string[] = [];
+  process.stderr.write = ((chunk: unknown) => {
+    lines.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  return { lines, restore: () => {
+    process.stderr.write = original;
+  } };
+}
+
 test("2-token BPE boundary healing recovers from newline merge with <1e-6 5-head parity", async () => {
   const pageDir = makeTempDir("ws1-bpe-");
   try {
@@ -1068,6 +1153,136 @@ test("PI_WARDEN_ONNX_PROVIDERS=cpu puts every session on the CPU provider and le
     assert.equal(explicitCpu.activeExecutionProvider, "cpu");
     assertCpuOnlyCreations("explicit providers: [cpu]");
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a DirectML session set that fails its first backbone inference is re-created on CPU once, and the fallback is recorded", async () => {
+  const dir = makeTempDir("ws1-ep-inference-");
+  const stderr = captureStderr();
+  try {
+    const fixture = makeOnnxRunFixture(join(dir, "fallback"), "gpu");
+    const backend = await WardenS1OnnxBackend.loadFromLocalDir({
+      modelDir: fixture.modelDir,
+      ortPath: fixture.ortPath,
+      platform: "win32",
+      env: {},
+      threads: 1,
+    });
+    assert.equal(backend.activeExecutionProvider, "dml");
+    assert.equal(backend.providerFallback === null, true);
+
+    // The embed graph itself runs on DirectML, so the swap must stay armed for the graphs that have not run yet.
+    const embeds = await backend.embedIds([1, 2, 3]);
+    assert.deepEqual(embeds.dims, [1, 3, 4]);
+    assert.equal(backend.activeExecutionProvider, "dml");
+
+    await backend.runSession("backbone", {});
+
+    assert.equal(backend.activeExecutionProvider, "cpu");
+    assert.deepEqual(
+      fixture.creates().map((c) => `${c.model}:${c.eps.join(",")}`),
+      [
+        "embed.onnx:dml,cpu",
+        "backbone.onnx:dml,cpu",
+        "heads.onnx:dml,cpu",
+        "embed.onnx:cpu",
+        "backbone.onnx:cpu",
+        "heads.onnx:cpu",
+      ],
+      "the DirectML set is created once, then the whole set is created again on CPU",
+    );
+    const runs = fixture.runs();
+    assert.ok(
+      runs.some((r) => r.model === "backbone.onnx" && r.gpu && r.released !== true),
+      "the DirectML backbone run is attempted before the swap",
+    );
+    assert.deepEqual(
+      runs.filter((r) => r.released === true).map((r) => `${r.model}:${r.gpu}`),
+      ["embed.onnx:true", "backbone.onnx:true", "heads.onnx:true"],
+      "the DirectML sessions are released before the CPU set is created",
+    );
+    assert.ok(
+      runs.some((r) => r.model === "backbone.onnx" && !r.gpu && r.released !== true),
+      "the failed run is retried on the CPU set",
+    );
+    const fallback = backend.providerFallback;
+    assert.equal(fallback?.from, "dml");
+    assert.equal(fallback?.to, "cpu");
+    assert.match(fallback?.error ?? "", /80070057/);
+    const logLines = stderr.lines.filter((line) => line.startsWith("warden-s1 onnx provider fallback: dml -> cpu"));
+    assert.equal(logLines.length, 1);
+    assert.match(logLines[0]!, /80070057/);
+
+    const engine = new WardenS1OnnxEngine({
+      backend,
+      modelId: "warden-s1-test",
+      modelDir: fixture.modelDir,
+      pageDir: join(dir, "pages"),
+    });
+    assert.equal(engine.stats().activeExecutionProvider, "cpu");
+    assert.equal(engine.stats().provider_fallback?.from, "dml");
+    engine.close();
+  } finally {
+    stderr.restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("no inference fallback runs on an already-CPU provider, behind an explicit provider list, or more than once", async () => {
+  const dir = makeTempDir("ws1-ep-no-inference-fallback-");
+  const stderr = captureStderr();
+  try {
+    // 1. PI_WARDEN_ONNX_PROVIDERS=cpu resolves to a single candidate, so its first inference failure is the answer.
+    const cpuFixture = makeOnnxRunFixture(join(dir, "cpu"), "always");
+    const cpuBackend = await WardenS1OnnxBackend.loadFromLocalDir({
+      modelDir: cpuFixture.modelDir,
+      ortPath: cpuFixture.ortPath,
+      platform: "win32",
+      env: { PI_WARDEN_ONNX_PROVIDERS: "cpu" },
+      threads: 1,
+    });
+    assert.equal(cpuBackend.activeExecutionProvider, "cpu");
+    await assert.rejects(cpuBackend.runSession("backbone", {}), /80070057/);
+    assert.deepEqual(cpuFixture.creates().map((c) => c.eps), [["cpu"], ["cpu"], ["cpu"]]);
+    assert.equal(cpuBackend.providerFallback, null);
+    assert.deepEqual(cpuFixture.runs().filter((r) => r.released === true), []);
+
+    // 2. An explicit provider list is used as given: no CPU candidate stands behind it.
+    const explicitFixture = makeOnnxRunFixture(join(dir, "explicit"), "always");
+    const explicitBackend = await WardenS1OnnxBackend.loadFromLocalDir({
+      modelDir: explicitFixture.modelDir,
+      ortPath: explicitFixture.ortPath,
+      platform: "win32",
+      env: {},
+      providers: ["dml"],
+      threads: 1,
+    });
+    assert.equal(explicitBackend.activeExecutionProvider, "dml");
+    await assert.rejects(explicitBackend.runSession("backbone", {}), /80070057/);
+    assert.deepEqual(explicitFixture.creates().map((c) => c.eps), [["dml"], ["dml"], ["dml"]]);
+    assert.equal(explicitBackend.activeExecutionProvider, "dml");
+    assert.equal(explicitBackend.providerFallback, null);
+
+    // 3. The swap happens once: a CPU retry that also fails is reported, never swapped again.
+    const onceFixture = makeOnnxRunFixture(join(dir, "once"), "always");
+    const onceBackend = await WardenS1OnnxBackend.loadFromLocalDir({
+      modelDir: onceFixture.modelDir,
+      ortPath: onceFixture.ortPath,
+      platform: "win32",
+      env: {},
+      threads: 1,
+    });
+    await assert.rejects(onceBackend.runSession("backbone", {}), /80070057/);
+    assert.equal(onceBackend.activeExecutionProvider, "cpu");
+    assert.equal(onceFixture.creates().length, 6);
+    assert.equal(onceBackend.providerFallback?.from, "dml");
+    await assert.rejects(onceBackend.runSession("backbone", {}), /80070057/);
+    assert.equal(onceFixture.creates().length, 6, "a later failure must not create another session set");
+    const fallbackLines = stderr.lines.filter((line) => line.startsWith("warden-s1 onnx provider fallback:"));
+    assert.equal(fallbackLines.length, 1, "the fallback is recorded once, not once per attempt");
+  } finally {
+    stderr.restore();
     rmSync(dir, { recursive: true, force: true });
   }
 });
