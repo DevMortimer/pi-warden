@@ -1792,6 +1792,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   let loadedSkillNames = new Set<string>();
   let queuedRevision = 0;
   let beforeAgentStartFired = false;
+  /** True when the last input Pi admitted came from the operator, not from an extension (`sendUserMessage`). */
+  let lastInputWasOperator = false;
   let needsReassessment = false;
   // Index state: loaded once per session, reported once when stale.
   let globalIndexFile: IndexFile | undefined;
@@ -1983,6 +1985,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     holds.reset();
     taintMonitor.reset();
     regretCandidates = [];
+    lastInputWasOperator = false;
     const sessionId = typeof ctx.sessionManager.getSessionId === "function" ? ctx.sessionManager.getSessionId() : String(process.pid);
     activeSessionId = sessionId;
     // Each Pi session is its own slot in the shared daemon; prewarming stays off until the session actually invokes local judgments.
@@ -2225,6 +2228,20 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     }
   };
 
+  /**
+   * A prompt that belongs to the operator advances the per-prompt state: the APPA ruling turn (so the reply's
+   * single-use call ruling counts), the restatement window, and the hold ledger. before_agent_start runs this for the
+   * prompt it starts; a steer or follow-up admitted at message_start runs it there instead. `noteRuling` is false for an
+   * injected run or a custom message, whose prompt must never authorize a tainted sink.
+   */
+  const advancePromptTurn = (prompt: string | undefined, config: WardenConfig, noteRuling: boolean): void => {
+    if (noteRuling && typeof prompt === "string" && prompt.trim()) taintMonitor.noteUserPrompt(prompt);
+    finals.reset();
+    holds.promptArrived();
+    regretCandidates = holds.candidates();
+    if (regretCandidates.length && !judgeFor(config)) settleRegret(config, { regretted: textRegrets(prompt), via: "text" });
+  };
+
   // A new user prompt starts a new attempt history and a new restatement window; answering the
   // user is never a restatement.
   pi.on("before_agent_start", async (event, ctx) => {
@@ -2261,9 +2278,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     if (typeof (event as { prompt?: unknown }).prompt === "string") autonomousGatedThisPrompt = false;
     const rawUserPrompt = (event as { prompt?: unknown }).prompt;
     // Only genuine operator prompts advance the APPA ruling turn; command-injected runs never authorize tainted sinks.
-    if (typeof rawUserPrompt === "string" && rawUserPrompt.trim() && !(injectedRun && rawUserPrompt === injectedRun.prompt)) {
-      taintMonitor.noteUserPrompt(rawUserPrompt);
-    }
+    const operatorPrompt = typeof rawUserPrompt === "string" && rawUserPrompt.trim() !== "" && !(injectedRun && rawUserPrompt === injectedRun.prompt);
     if (config.enabled && typeof rawUserPrompt === "string" && rawUserPrompt.trim() && isLocalBackendMode(config.typesafeBackend)) {
       if (!s1Tracker.chunks[0]?.pinned) {
         const rules = config.rules.enabled ? resolveRulesFile(ctx.cwd, config.rules) : null;
@@ -2271,15 +2286,12 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       }
       streamTurn({ role: "user", text: clipTurn(rawUserPrompt) });
     }
-    finals.reset();
+    // Holds the user never approved wait for the reply and the run it starts; last turn's allowed calls wait for the regret question.
+    advancePromptTurn(typeof rawUserPrompt === "string" ? rawUserPrompt : undefined, config, operatorPrompt);
     runaway.reset();
     runawayStops = 0;
     actionGuard.turnEnd();
     rulesGuard.turnEnd();
-    // Holds the user never approved wait for the reply and the run it starts; last turn's allowed calls wait for the regret question.
-    holds.promptArrived();
-    regretCandidates = holds.candidates();
-    if (regretCandidates.length && !judgeFor(config)) settleRegret(config, { regretted: textRegrets(event.prompt), via: "text" });
 
     // ── Conscience: initial assessment on normal operator prompts ──
     // The assessment runs in the background: the prompt never waits for Jev. A tip it produces lands in this run's
@@ -2504,6 +2516,14 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     // A user message without a prior before_agent_start is a queued prompt.
     if (event.message.role === "user") {
       const config = configFor(ctx);
+      const content = event.message.content;
+      const prompt = typeof content === "string" ? content : content.filter((part): part is { type: "text"; text: string } => part.type === "text").map(part => part.text).join("\n");
+      // An operator's steer or follow-up is admitted here while the previous run finishes, so it advances the same
+      // per-prompt state before_agent_start would; otherwise the reply answering a held call never grants its single-use
+      // ruling and the restatement window keeps the run it replied to. The input handler records who sent the last input,
+      // so an extension-injected prompt never authorizes a tainted sink.
+      if (!beforeAgentStartFired && lastInputWasOperator) advancePromptTurn(prompt, config, true);
+      lastInputWasOperator = false;
       if (config.enabled && config.conscience.enabled && !beforeAgentStartFired) {
         // This is a queued prompt admitted at message_start without before_agent_start.
         // Assess against the last valid skill snapshot plus current tools.
@@ -2511,8 +2531,6 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
         if (judge && cachedSkills.length > 0) {
           const myGeneration = conscienceGeneration;
           // Pi sends a queued prompt (a steer, a follow-up, or sendUserMessage) as content parts, not as a string.
-          const content = event.message.content;
-          const prompt = typeof content === "string" ? content : content.filter((part): part is { type: "text"; text: string } => part.type === "text").map(part => part.text).join("\n");
           const redactedText = redact(prompt).slice(0, 2000);
           const branch = typeof ctx.sessionManager?.getBranch === "function" ? ctx.sessionManager.getBranch() : [];
           const spine = taskSpine(branch, prompt);
@@ -3931,6 +3949,9 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     }
     // Operator input invalidates in-flight conscience assessments and starts a fresh autonomous gate budget.
     if (operatorInput) autonomousGatedThisPrompt = false;
+    // Remember who sent the last input: an operator's queued prompt advances the per-prompt state at message_start,
+    // while an extension's injected prompt must not. A swallowed input never reaches a message, so it does not count.
+    lastInputWasOperator = operatorInput;
     conscienceGeneration++;
     settleSteers(configFor(ctx), steerWatch.user());
   });

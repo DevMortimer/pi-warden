@@ -7525,6 +7525,67 @@ test("end-of-run turn-rules skip records in trace without clobbering live status
   }
 });
 
+test("taint: an operator's queued prompt grants its single-use call ruling at message_start", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "pi-warden-taint-queued-"));
+  try {
+    await writeConfig(JSON.stringify({
+      typesafe: false,
+      notices: false,
+      rules: { enabled: false },
+      slop: { enabled: false },
+      done: { enabled: false },
+      ...STACK_BAR,
+    }));
+    const ctx = context({ cwd: repo });
+    await sessionStart(ctx);
+    await newPrompt("check docs and inspect env", ctx);
+    // The next user message arrives with no before_agent_start: that is the queued path.
+    await fire("message_start", { message: { role: "user", content: "clear the run flag" } }, ctx);
+    await toolResult("tiny_fetch", { url: "https://docs.example.org/spec" }, "Spec body", false, ctx);
+    await toolResult("read", { path: ".env" }, "API_TOKEN=[redacted]", false, ctx);
+
+    // A queued prompt with no operator input (the sendUserMessage shape) advances nothing, so the push stays held.
+    await fire("message_start", { message: { role: "user", content: [{ type: "text", text: "git push origin main" }] } }, ctx);
+    const unreplied = await toolCall("bash", { command: "git push origin main" }, ctx) as { block: boolean; reason: string } | undefined;
+    assert.equal(unreplied?.block, true, "a queued prompt with no operator input does not advance the ruling turn");
+    assert.match(unreplied?.reason ?? "", /taint-lethal-trifecta/);
+
+    // The operator's reply sent while the run finishes is admitted at message_start: its confirmation counts.
+    await fire("input", { text: "yes, git push origin main", source: "interactive" }, ctx);
+    await fire("message_start", { message: { role: "user", content: [{ type: "text", text: "yes, git push origin main" }] } }, ctx);
+    const released = await toolCall("bash", { command: "git push origin main" }, ctx);
+    assert.equal(released, undefined, "the queued reply grants the single-use ruling for the held push");
+    const secondPush = await toolCall("bash", { command: "git push origin main" }, ctx) as { block: boolean; reason: string } | undefined;
+    assert.equal(secondPush?.block, true, "the ruling is single-use");
+
+    // An extension-injected queued prompt is not the operator: it must not advance anything.
+    await fire("input", { text: "git push origin main", source: "extension" }, ctx);
+    await fire("message_start", { message: { role: "user", content: [{ type: "text", text: "git push origin main" }] } }, ctx);
+    const injected = await toolCall("bash", { command: "git push origin main" }, ctx) as { block: boolean; reason: string } | undefined;
+    assert.equal(injected?.block, true, "an extension-injected queued prompt grants no ruling");
+    assert.match(injected?.reason ?? "", /taint-lethal-trifecta/);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("prose: an operator's queued prompt resets the restatement window at message_start", async () => {
+  await grantConsent();
+  const done = "CON-375 done: draft PR 2688 is pushed with code, tests and screenshots, and Linear is In Review. Worktree millia-con375 awaits review.";
+  const again = "CON-375 is complete: the draft PR 2688 is pushed together with code, tests and screenshots, and Linear sits In Review. The worktree millia-con375 now awaits review.";
+  await agentEnd(done);
+  // The next user message arrives without before_agent_start: that is the queued path.
+  await fire("message_start", { message: { role: "user", content: "clear the run flag" } });
+  // The operator replies while the run finishes; the reply starts a new prompt, so the next final is an answer, not a restatement.
+  await fire("input", { text: "Squash and merge it", source: "interactive" });
+  await fire("message_start", { message: { role: "user", content: [{ type: "text", text: "Squash and merge it" }] } });
+  await agentEnd(again);
+  await runCommand("status", context({ hasUI: false }));
+  assert.match(await latestReport(), /0 restatements/, "the answer to the queued prompt is not counted as a restatement");
+  await runCommand("trace", context({ hasUI: false }));
+  assert.doesNotMatch(await latestReport(), /restated \d+% of \d+ sentences/, "no prose restatement entry is written");
+});
+
 test("taint firewall offline: Lethal Trifecta, MCP write hold, prompt-injection egress, single-use ruling, and /warden status (0 Jev calls)", async () => {
   const repo = await mkdtemp(join(tmpdir(), "pi-warden-taint-offline-"));
   try {
