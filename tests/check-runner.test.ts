@@ -18,9 +18,17 @@ function createFakeNpm(dir: string): { scriptPath: string; logPath: string } {
   const scriptPath = join(dir, "fake-npm.mjs");
   const logPath = join(dir, "steps.jsonl");
   const body = [
-    'import { appendFileSync, writeFileSync } from "node:fs";',
+    'import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
     "const args = process.argv.slice(2);",
     `appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + "\\n");`,
+    '// A real `npm ci` leaves tsc/tsx behind; FAKE_NPM_SEED_DEPS makes the stand-in do the same.',
+    'if (process.env.FAKE_NPM_SEED_DEPS && args[0] === "ci") {',
+    '  mkdirSync(join(process.cwd(), "node_modules", ".bin"), { recursive: true });',
+    '  mkdirSync(join(process.cwd(), "node_modules", "tsx"), { recursive: true });',
+    '  writeFileSync(join(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc"), "");',
+    '  writeFileSync(join(process.cwd(), "node_modules", "tsx", "package.json"), "{}");',
+    "}",
     'const readyFile = process.env.FAKE_NPM_READY_FILE;',
     'const holdStep = process.env.FAKE_NPM_HOLD_STEP;',
     'if (holdStep && args.join(" ") === holdStep) {',
@@ -196,7 +204,7 @@ test("scripts/check.mjs auto-bootstraps with npm ci when node_modules is missing
 
     const run = spawnSync(process.execPath, [script], {
       cwd: dir,
-      env: { ...process.env, npm_execpath: scriptPath, [NO_AUTO_INSTALL_ENV]: "" },
+      env: { ...process.env, npm_execpath: scriptPath, [NO_AUTO_INSTALL_ENV]: "", FAKE_NPM_SEED_DEPS: "1" },
       encoding: "utf8",
       timeout: 15_000,
     });
@@ -287,6 +295,69 @@ test("runCheck propagates bootstrap failure without running typecheck, build, or
 
     assert.deepEqual(result, { exitCode: 7, signal: null });
     assert.match(chunks.join(""), /npm ci --no-audit --no-fund/);
+    assert.match(chunks.join(""), new RegExp(`${NO_AUTO_INSTALL_ENV}=1`));
+    assert.match(chunks.join(""), /--offload local/);
+    assert.doesNotMatch(chunks.join(""), /tsc: not found/i);
+    assert.deepEqual(readLoggedSteps(logPath), [["ci", "--no-audit", "--no-fund"]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runCheck stops when a bootstrap install exits 0 but leaves no tsc/tsx", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "check-runner-ci-incomplete-"));
+  try {
+    const { scriptPath, logPath } = createFakeNpm(dir);
+    const chunks: string[] = [];
+    const result = await runCheck({
+      rootDir: dir,
+      env: { ...process.env, npm_execpath: scriptPath, [NO_AUTO_INSTALL_ENV]: "" },
+      stderr: {
+        write(chunk: string | Uint8Array): boolean {
+          chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+          return true;
+        },
+      },
+    });
+
+    assert.deepEqual(result, { exitCode: 1, signal: null });
+    assert.match(chunks.join(""), /--include=dev/);
+    assert.doesNotMatch(chunks.join(""), /tsc: not found/i);
+    assert.deepEqual(readLoggedSteps(logPath), [["ci", "--no-audit", "--no-fund"]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runCheck bounds the bootstrap install and reports one clear line when it hangs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "check-runner-ci-hang-"));
+  try {
+    const { scriptPath, logPath } = createFakeNpm(dir);
+    const readyFile = join(dir, "ready.pid");
+    const chunks: string[] = [];
+    const started = Date.now();
+    const result = await runCheck({
+      rootDir: dir,
+      env: {
+        ...process.env,
+        npm_execpath: scriptPath,
+        [NO_AUTO_INSTALL_ENV]: "",
+        FAKE_NPM_HOLD_STEP: "ci --no-audit --no-fund",
+        FAKE_NPM_READY_FILE: readyFile,
+      },
+      installTimeoutMs: 500,
+      stderr: {
+        write(chunk: string | Uint8Array): boolean {
+          chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+          return true;
+        },
+      },
+    });
+
+    assert.ok(Date.now() - started < 10_000, "the bounded install must not wait for the held step");
+    assert.deepEqual(result, { exitCode: 1, signal: null });
+    assert.match(chunks.join(""), /install exceeded 500ms/);
+    assert.match(chunks.join(""), /--offload local/);
     assert.deepEqual(readLoggedSteps(logPath), [["ci", "--no-audit", "--no-fund"]]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
