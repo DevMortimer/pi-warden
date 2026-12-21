@@ -989,7 +989,7 @@ function formatHoldReason(
   token?: string,
 ): string {
   const recovery = token
-    ? `Release: reply "confirm ${token}" to allow this exact call once (session taint stays armed), or complete local work without this call. Ticket ${token} expires after a few prompts.`
+    ? `Release: reply "confirm ${token}" to allow this exact call once (session taint stays armed), or complete local work without this call. Ticket ${token} expires after a few prompts`
     : "Recovery: (1) ask the user to explicitly confirm this exact outbound step in their next reply to grant a single-use call ruling, or (2) complete local edits and tests without sending data externally.";
   if (id === "taint-injection-egress") {
     return `${id}: suspected prompt injection from ${summarizeSources(injection)} before ${sink.label}. ${recovery}`;
