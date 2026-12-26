@@ -809,30 +809,25 @@ test("300 skills yields catalog_limit and no selection from partial list", async
 
 /* ─── assess: deadline (defect 6) ───────────────────────────────────── */
 
-test("assess uses min(conscience.timeoutMs, sharedTimeoutMs) for deadline", async () => {
+test("assess takes the shared timeout over its own and reports a passed deadline as a timeout", async () => {
+  let judgeCalls = 0;
   const start = 1000;
-  let elapsed = 0;
+  let reads = 0;
+  // `start` is 1000; every later read is far past the 200 ms shared deadline but still inside conscience's 10000 ms.
+  const now = () => (reads++ === 0 ? start : start + 4000);
   const judge: Judge = {
     evaluate: async () => {
-      elapsed = Date.now() - start;
-      return {
-        answers: {
-          conscience_disposition: {
-            type: "choice", choice: "no_gap", confidence: 0.9,
-            probabilities: { advance: 0, awaiting_user: 0, no_gap: 0.9, unclear: 0.1 },
-          },
-        },
-      };
+      judgeCalls++;
+      return { answers: {} };
     },
   };
-  // conscience says 10000ms but shared says 200ms → effective is 200ms
-  await assess(
+  const result = await assess(
     "verify the numbers", "", defaultSkills, defaultTools, [], [],
-    { judge, config: fakeConfig({ timeoutMs: 10000 }), sharedTimeoutMs: 200, now: () => start },
+    { judge, config: fakeConfig({ timeoutMs: 10000 }), sharedTimeoutMs: 200, now },
   );
-  // The timeout check happens before the judge call, so if shared is small, it may timeout
-  // But since the judge is instant here, it should complete
-  assert.ok(true, "should not throw");
+  assert.equal(judgeCalls, 0, "the shared 200 ms deadline had passed, so no request may go out");
+  assert.equal(result.skipReason, "error");
+  assert.equal(result.errorCategory, "timeout");
 });
 
 /* ─── assess: unit paths ────────────────────────────────────────────── */
@@ -874,17 +869,27 @@ test("assess returns no_gap when disposition is no_gap", async () => {
   assert.equal(result.selected, null);
 });
 
-test("assess handles judge timeout gracefully", async () => {
-  const slowJudge: Judge = {
-    evaluate: () => new Promise(resolve => setTimeout(() => resolve({ answers: {} }), 5000)),
+test("assess reports an in-flight judge call that never answers as a timeout", async () => {
+  let judgeCalls = 0;
+  const stalledJudge: Judge = {
+    evaluate: () => {
+      judgeCalls++;
+      return new Promise(() => {});
+    },
   };
+  // `start` is 1000 and the 5000 ms budget leaves 20 ms at the call: positive, so the request goes out and the
+  // race decides. The judge never settles, so the outcome does not depend on how fast the host runs.
+  let reads = 0;
+  const now = () => (reads++ === 0 ? 1000 : 5980);
   const result = await assess("verify the numbers", "", defaultSkills, defaultTools, [], [], {
-    judge: slowJudge,
-    config: fakeConfig({ timeoutMs: 10 }),
+    judge: stalledJudge,
+    config: fakeConfig({ timeoutMs: 5000 }),
     sharedTimeoutMs: 5000,
-    now: () => Date.now(),
+    now,
   });
+  assert.equal(judgeCalls, 1, "the request went out once");
   assert.equal(result.skipReason, "error", "should return error on timeout");
+  assert.equal(result.errorCategory, "timeout");
 });
 
 test("assess handles judge throwing gracefully", async () => {
