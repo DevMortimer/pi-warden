@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   daemonEvaluate,
   daemonLogPath,
@@ -12,8 +15,9 @@ import {
   isPidAlive,
   stopWardenS1Daemon,
 } from "../src/warden-s1-daemon.js";
-import { startOnnxWorkerServer } from "../src/warden-s1-onnx-worker.js";
+import { installStdoutErrorGuard, startOnnxWorkerServer } from "../src/warden-s1-onnx-worker.js";
 import type { OnnxWorkerServerHandle } from "../src/warden-s1-onnx-worker.js";
+import { appendLifecycleLine, DAEMON_LOG_MIN_BYTES } from "../src/warden-s1-log.js";
 
 const QUESTIONS = { ok: { type: "noul", instructions: "Healthy?" } };
 const ALLOWED_EVENT_KEYS = new Set([
@@ -547,5 +551,261 @@ test("queue_running reports the pump separately from in_flight for non-inference
     assert.equal(after.in_flight, 0);
   } finally {
     await handle.close();
+  }
+});
+
+test("the bounded append counts bytes including the newline, rotates once past the cap, and never clamps a long line", async () => {
+  const dir = makeTempDir("ws1-obs-append-");
+  const cap = DAEMON_LOG_MIN_BYTES;
+  const logPath = join(dir, "lifecycle.log");
+  const backupPath = `${logPath}.1`;
+  const bytes = (text: string): number => Buffer.byteLength(`${text}\n`, "utf8");
+  const sizeOf = (path: string): number | null => (existsSync(path) ? statSync(path).size : null);
+  try {
+    const line = "x".repeat(200);
+
+    // A fresh path is created owner-only, and the first line never rotates.
+    assert.equal(appendLifecycleLine(logPath, line, cap), true);
+    assert.equal(statSync(logPath).mode & 0o777, 0o600, "the log file is owner-only");
+    assert.equal(sizeOf(backupPath), null, "the first line never rotates");
+
+    // An exact fit stays in the active log; one byte more rotates exactly once.
+    writeFileSync(logPath, "f".repeat(cap - bytes(line)));
+    assert.equal(appendLifecycleLine(logPath, line, cap), true);
+    assert.equal(sizeOf(backupPath), null, "an exact fit does not rotate");
+    assert.equal(sizeOf(logPath), cap);
+    rmSync(backupPath, { force: true });
+    writeFileSync(logPath, "f".repeat(cap - bytes(line) + 1));
+    assert.equal(appendLifecycleLine(logPath, line, cap), true);
+    assert.equal(sizeOf(backupPath), cap - bytes(line) + 1, "one byte over the cap rotates once");
+    assert.equal(sizeOf(logPath), bytes(line));
+
+    // A multibyte line is measured in bytes, not UTF-16 code units.
+    const multibyte = `${"á".repeat(300)}→`;
+    assert.ok(Buffer.byteLength(multibyte, "utf8") > multibyte.length, "the fixture spans several bytes per character");
+    rmSync(backupPath, { force: true });
+    writeFileSync(logPath, "f".repeat(cap - Buffer.byteLength(multibyte, "utf8") + 2));
+    assert.equal(appendLifecycleLine(logPath, multibyte, cap), true);
+    assert.equal(sizeOf(backupPath) !== null, true, "the byte count decides rotation, not the character count");
+    assert.equal(sizeOf(logPath), bytes(multibyte));
+    assert.equal(sizeOf(logPath)! <= cap, true);
+
+    // A line longer than the cap is written whole, once, and is not clamped or retried.
+    rmSync(backupPath, { force: true });
+    writeFileSync(logPath, "seed\n");
+    const oversized = "o".repeat(cap + 500);
+    assert.equal(appendLifecycleLine(logPath, oversized, cap), true);
+    assert.equal(sizeOf(backupPath), 5, "the oversized line rotates the seed away first");
+    assert.equal(sizeOf(logPath), bytes(oversized), "an oversized line is written whole");
+    assert.equal(readFileSync(logPath, "utf8"), `${oversized}\n`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a log path that cannot be written drops the lines and changes no request, queue, or cleanup state", async () => {
+  const dir = makeTempDir("ws1-obs-perm-");
+  const readOnly = join(dir, "readonly");
+  const stateFile = join(dir, "daemon.json");
+  mkdirSync(readOnly, { mode: 0o500 });
+  try {
+    const handle = await startOnnxWorkerServer({
+      mockWeights: true,
+      idleShutdownSec: 0,
+      stateFile,
+      logFile: join(readOnly, "lifecycle.log"),
+      logMaxBytes: 1024,
+    });
+    try {
+      const res = await postEvaluate(handle, "perm-session", "## Turn 0\nUnwritable log.");
+      assert.equal(res.status, 200, "a failed append cannot fail the request");
+      await res.json();
+      assert.equal(handle.engine.requestsServed, 1);
+      assert.equal(handle.engine.requestsStarted, 1);
+      assert.equal(handle.engine.requestsFinished, 1);
+      assert.equal(handle.engine.queue.pendingCount, 0);
+      assert.equal(handle.engine.queue.inFlight, 0);
+      assert.equal(existsSync(join(readOnly, "lifecycle.log")), false, "the failed append wrote nothing");
+    } finally {
+      await handle.close();
+    }
+    assert.equal(existsSync(stateFile), false, "a failed append cannot prevent metadata removal");
+    assert.equal(handle.engine.lastShutdownReason, "api_close");
+  } finally {
+    chmodSync(readOnly, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a piped stdout EPIPE drops only the line, while the request finishes once and metadata is removed", async () => {
+  const dir = makeTempDir("ws1-obs-epipe-pipe-");
+  const stateFile = join(dir, "daemon.json");
+  const token = "epipe-regression-token";
+  const workerEntry = resolve(dirname(fileURLToPath(import.meta.url)), "../src/warden-s1-onnx-worker.ts");
+  const child = spawn(
+    process.execPath,
+    [
+      "--import",
+      import.meta.resolve("tsx"),
+      workerEntry,
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "0",
+      "--state-dir",
+      dir,
+      "--state-file",
+      stateFile,
+      "--idle-shutdown-sec",
+      "3",
+      "--token",
+      token,
+      "--mock-weights",
+    ],
+    { cwd: dir, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdoutText = "";
+  let stderrText = "";
+  const ready = new Promise<Record<string, unknown> | null>((resolveP) => {
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutText += chunk.toString("utf8");
+      const line = stdoutText.split("\n").find((entry) => entry.includes('"ready":true'));
+      if (line) {
+        resolveP(JSON.parse(line) as Record<string, unknown>);
+        stdoutText = "";
+      }
+    });
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderrText += chunk.toString("utf8");
+  });
+  const exited = new Promise<number | null>((resolveP) => child.once("exit", (code) => resolveP(code)));
+  try {
+    const readyInfo = await Promise.race([ready, sleep(30_000).then(() => null)]);
+    assert.ok(readyInfo, `the worker never became ready: ${stderrText}`);
+    // Break the pipe: the worker's next stdout write fails the way a dead reader makes it fail.
+    child.stdout.destroy();
+    await sleep(200);
+
+    const res = await fetch(`http://127.0.0.1:${String(readyInfo.port)}/v1/evaluate`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ state: "## Turn 0\nEPIPE regression.", questions: QUESTIONS }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    assert.equal(res.status, 200, "a broken stdout cannot fail the request");
+    await res.json();
+
+    const code = await Promise.race([exited, sleep(20_000).then(() => "timeout" as const)]);
+    assert.equal(code, 0, `the worker exits cleanly on its idle timeout, not from a write error: ${stderrText}`);
+    assert.equal(existsSync(stateFile), false, "the idle shutdown still removes the metadata file");
+    assert.equal(/Unhandled 'error' event/.test(stderrText), false, "no unhandled stream error reaches stderr");
+  } finally {
+    child.kill("SIGKILL");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the stdout guard drops an EPIPE line and reports any other write error on stderr", () => {
+  const stream = new PassThrough();
+  const stderrWrites: string[] = [];
+  const originalStderr = process.stderr.write.bind(process.stderr);
+  const detach = installStdoutErrorGuard(stream);
+  let unrelated: unknown = null;
+  process.stderr.write = ((chunk: unknown): boolean => {
+    stderrWrites.push(typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8"));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    stream.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+    process.stderr.write = originalStderr as typeof process.stderr.write;
+    assert.equal(stderrWrites.length, 0, "an EPIPE drops the line without noise");
+    process.stderr.write = ((chunk: unknown): boolean => {
+      stderrWrites.push(typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8"));
+      return true;
+    }) as typeof process.stderr.write;
+    stream.emit("error", Object.assign(new Error("disk gone"), { code: "EIO" }));
+  } catch (err) {
+    unrelated = err;
+  } finally {
+    process.stderr.write = originalStderr as typeof process.stderr.write;
+    detach();
+  }
+  assert.equal(unrelated, null, "neither error escapes as a throw");
+  assert.match(stderrWrites.join(""), /stdout write failed \(EIO: disk gone\)/, "an unrelated error is not silent");
+  assert.equal(stream.listenerCount("error"), 0, "the handler is removed by reference");
+});
+
+test("PUT and DELETE answer 405 with a ws1 header and never emit a lifecycle line", async () => {
+  const capture = captureWorkerStdout();
+  const handle = await startOnnxWorkerServer({ mockWeights: true, idleShutdownSec: 0 });
+  try {
+    const ids: string[] = [];
+    for (const method of ["PUT", "DELETE"]) {
+      const res = await fetch(`${handle.url}/v1/evaluate`, {
+        method,
+        headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(10_000),
+      });
+      assert.equal(res.status, 405);
+      const headerId = res.headers.get("x-typesafe-request-id") ?? "";
+      assert.match(headerId, /^ws1-[0-9a-f]{12}$/, `${method} keeps the response id header`);
+      ids.push(headerId);
+      await res.json();
+    }
+    assert.equal(capture.events().length, 0, "a non-POST method emits no lifecycle line");
+
+    const ok = await postEvaluate(handle, "method-session", "## Turn 0\nPOST only.");
+    assert.equal(ok.status, 200);
+    await ok.json();
+    const postId = ok.headers.get("x-typesafe-request-id") ?? "";
+    const events = capture.events();
+    assert.equal(events.length, 2, "the POST still logs its start and finish");
+    assert.equal(events.some((entry) => ids.includes(String(entry.request_id))), false, "a 405 id names no logged line");
+    assert.equal(events.every((entry) => entry.request_id === postId), true);
+  } finally {
+    await handle.close();
+    capture.restore();
+  }
+});
+
+test("an explicit --log-file rotates lifecycle lines live and keeps every line on the reopened path", async () => {
+  const dir = makeTempDir("ws1-obs-live-rotate-");
+  const logPath = join(dir, "worker.log");
+  const backupPath = `${logPath}.1`;
+  const cap = 1024;
+  const handle = await startOnnxWorkerServer({ mockWeights: true, idleShutdownSec: 0, logFile: logPath, logMaxBytes: cap });
+  try {
+    for (let i = 0; i < 12; i++) {
+      const res = await postEvaluate(handle, "live-rotate", `## Turn 0\nRotation ${i}.`);
+      assert.equal(res.status, 200);
+      await res.json();
+    }
+    assert.equal(existsSync(backupPath), true, "the lifecycle appends rotate the active log once it fills");
+    assert.ok(statSync(logPath).size <= cap, "the active log stays within the cap");
+    assert.ok(statSync(backupPath).size <= cap, "the backup stays within the cap");
+  } finally {
+    await handle.close();
+  }
+  try {
+    assert.ok(existsSync(logPath), "the active path exists after shutdown");
+    const active = readFileSync(logPath, "utf8").split("\n").filter((line) => line.trim().startsWith("{"));
+    const backup = existsSync(backupPath)
+      ? readFileSync(backupPath, "utf8").split("\n").filter((line) => line.trim().startsWith("{"))
+      : [];
+    const kept = [...backup, ...active].map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.ok(kept.length > 2, "lifecycle lines landed in the rotated files, not on an old inode");
+    assert.equal(kept.every((entry) => entry.instance_id === handle.instanceId), true);
+    assert.equal(kept.every((entry) => typeof entry.event === "string"), true);
+    assert.equal(
+      statSync(logPath).size + (existsSync(backupPath) ? statSync(backupPath).size : 0) <= 2 * cap,
+      true,
+      "ordinary lifecycle lines keep active plus backup within 2 * cap",
+    );
+    const last = JSON.parse(active[active.length - 1]!) as Record<string, unknown>;
+    assert.equal(last.event, "shutdown", "the final shutdown line follows a rotation onto the live path");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

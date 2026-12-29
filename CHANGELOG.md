@@ -8,6 +8,13 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.14
+
+### Fixed
+
+- **ONNX lifecycle logging survives stdout EPIPE and rotates live:** an asynchronous `Error: write EPIPE` on a piped stdout now drops only the observability line; the request still answers, and cleanup and idle shutdown still run. The daemon passes `--log-file` and `--log-max-bytes`, and each lifecycle line reopens that path, rotating once before an append that would exceed the cap. Active plus `.1` stays within twice the cap for ordinary lines; an individually oversized line is written whole, and no bound is claimed for late native output on inherited descriptors.
+- **Observability documentation matches behavior:** lifecycle lines are POST-only, request lines carry the response `ws1` id, and shutdown lines carry reason and counters without a request id. The docs also distinguish synchronous write failures, scoped EPIPE handling, path-reopened lifecycle appends, and the old-inode limitation instead of claiming a whole-process bound.
+
 ## 2.21.13
 
 ### Fixed
