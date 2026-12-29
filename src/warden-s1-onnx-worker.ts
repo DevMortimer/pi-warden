@@ -2101,6 +2101,10 @@ class PriorityTaskQueue {
     return this.high.length + this.low.length;
   }
 
+  get isRunning(): boolean {
+    return this.running;
+  }
+
   idleSeconds(): number {
     if (this.inFlight > 0 || this.running || this.pendingCount > 0) return 0;
     return Math.max(0, (performance.now() - this.lastActivityAt) / 1000);
@@ -2962,7 +2966,7 @@ export class WardenS1OnnxEngine {
       latency_ms_p50: percentile(lats, 50),
       latency_ms_p95: percentile(lats, 95),
       queue_pending: this.queue.pendingCount,
-      queue_running: this.queue.inFlight,
+      queue_running: this.queue.isRunning ? 1 : 0,
       last_activity_at: new Date(this.queue.lastActivityWallAt).toISOString(),
       requests_started: this.requestsStarted,
       requests_finished: this.requestsFinished,
@@ -3070,6 +3074,8 @@ const LIFECYCLE_ROUTES = new Set([
   "/admin/shutdown",
 ]);
 
+const SHUTDOWN_REASONS = new Set(["idle_timeout", "admin_shutdown", "sigterm", "sigint", "api_close"]);
+
 type LifecycleEvent = "request_start" | "request_finish" | "client_disconnect" | "shutdown";
 
 interface LifecycleEventInput {
@@ -3104,13 +3110,17 @@ function emitLifecycleEvent(input: LifecycleEventInput): void {
     ...(input.sessionId !== undefined ? { session_ref: sessionRefOf(input.sessionId) } : {}),
     ...(input.reason !== undefined ? { reason: input.reason } : {}),
     queue_pending: engine.queue.pendingCount,
-    queue_running: engine.queue.inFlight,
+    queue_running: engine.queue.isRunning ? 1 : 0,
     idle_sec: Number(engine.idleSeconds().toFixed(2)),
     requests_started: engine.requestsStarted,
     requests_finished: engine.requestsFinished,
     client_disconnects: engine.clientDisconnects,
   };
-  process.stdout.write(`${JSON.stringify(line)}\n`);
+  try {
+    process.stdout.write(`${JSON.stringify(line)}\n`);
+  } catch {
+    // Observability must never interrupt a request or shutdown.
+  }
 }
 
 function removeStateFileIfOwned(stateFile: string | undefined, instanceId: string): void {
@@ -3313,8 +3323,9 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
   const close = async (reason: string = "api_close"): Promise<void> => {
     if (closed) return;
     closed = true;
-    engine.lastShutdownReason = reason;
-    emitLifecycleEvent({ engine, event: "shutdown", reason });
+    const shutdownReason = SHUTDOWN_REASONS.has(reason) ? reason : "unknown";
+    engine.lastShutdownReason = shutdownReason;
+    emitLifecycleEvent({ engine, event: "shutdown", reason: shutdownReason });
     if (idleTimer !== null) {
       clearInterval(idleTimer);
       idleTimer = null;

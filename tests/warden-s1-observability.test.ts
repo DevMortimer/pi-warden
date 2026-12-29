@@ -489,3 +489,63 @@ test("a probe flood cannot grow the daemon log, and lifecycle lines land in the 
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test("lifecycle logging is fail-open when stdout throws", async () => {
+  const dir = makeTempDir("ws1-obs-epipe-");
+  const stateFile = join(dir, "daemon.json");
+  const handle = await startOnnxWorkerServer({ mockWeights: true, idleShutdownSec: 0, stateFile });
+  const original = process.stdout.write.bind(process.stdout);
+  try {
+    process.stdout.write = ((chunk: unknown, ...args: unknown[]): boolean => {
+      const text = typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8");
+      if (text.startsWith('{"ts":"')) throw new Error("EPIPE");
+      return (original as (...rest: unknown[]) => boolean)(chunk, ...args);
+    }) as typeof process.stdout.write;
+
+    const res = await postEvaluate(handle, "epipe-session", "## Turn 0\nEPIPE check.");
+    assert.equal(res.status, 200);
+    await res.json();
+    assert.equal(handle.engine.requestsServed, 1, "a logging failure cannot fail the request");
+    await handle.close();
+    assert.equal(existsSync(stateFile), false, "a logging failure cannot prevent metadata removal");
+  } finally {
+    process.stdout.write = original as typeof process.stdout.write;
+    await handle.close().catch(() => undefined);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shutdown reasons are allowlisted and arbitrary text never reaches logs or stats", async () => {
+  const capture = captureWorkerStdout();
+  const handle = await startOnnxWorkerServer({ mockWeights: true, idleShutdownSec: 0 });
+  try {
+    await handle.close("RAW_SHUTDOWN_REASON_MARKER");
+    assert.equal(handle.engine.lastShutdownReason, "unknown");
+    assert.equal(handle.engine.stats().last_shutdown_reason, "unknown");
+  } finally {
+    await handle.close().catch(() => undefined);
+    capture.restore();
+  }
+  const shutdowns = capture.events().filter((entry) => entry.event === "shutdown");
+  assert.deepEqual(shutdowns.map((entry) => entry.reason), ["unknown"]);
+  assert.equal(capture.lines().join("\n").includes("RAW_SHUTDOWN_REASON_MARKER"), false);
+});
+
+test("queue_running reports the pump separately from in_flight for non-inference work", async () => {
+  const handle = await startOnnxWorkerServer({ mockWeights: true, idleShutdownSec: 0 });
+  try {
+    const pending = handle.engine.queue.enqueue(0, false, async () => {
+      await sleep(150);
+    });
+    const during = await getStats(handle);
+    assert.equal(during.queue_running, 1, "the non-inference pump is running");
+    assert.equal(during.in_flight, 0, "no inference is running");
+    await pending;
+    await waitUntil(() => !handle.engine.queue.isRunning, 1000);
+    const after = await getStats(handle);
+    assert.equal(after.queue_running, 0);
+    assert.equal(after.in_flight, 0);
+  } finally {
+    await handle.close();
+  }
+});
