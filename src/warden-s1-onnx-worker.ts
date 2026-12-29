@@ -8,6 +8,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { writeFileAtomicSync } from "./atomic.js";
+import { appendLifecycleLine, DAEMON_LOG_MAX_BYTES } from "./warden-s1-log.js";
 
 export const LINEAR_LAYERS = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22] as const;
 export const FULL_LAYERS = [3, 7, 11, 15, 19, 23] as const;
@@ -2994,6 +2995,9 @@ export interface OnnxWorkerServerOptions {
   readonly stateFile?: string;
   readonly stepDelayMs?: number;
   readonly threads?: number;
+  /** Explicit log path: lifecycle lines are appended there with rotation. Omitted means stdout, as before. */
+  readonly logFile?: string;
+  readonly logMaxBytes?: number;
 }
 
 export interface OnnxWorkerServerHandle {
@@ -3080,6 +3084,8 @@ type LifecycleEvent = "request_start" | "request_finish" | "client_disconnect" |
 
 interface LifecycleEventInput {
   readonly engine: WardenS1OnnxEngine;
+  /** Where the serialized line goes: the explicit log file, or stdout. */
+  readonly write: (line: string) => void;
   readonly event: LifecycleEvent;
   readonly requestId?: string;
   readonly route?: string;
@@ -3116,11 +3122,78 @@ function emitLifecycleEvent(input: LifecycleEventInput): void {
     requests_finished: engine.requestsFinished,
     client_disconnects: engine.clientDisconnects,
   };
-  try {
-    process.stdout.write(`${JSON.stringify(line)}\n`);
-  } catch {
-    // Observability must never interrupt a request or shutdown.
+  input.write(JSON.stringify(line));
+}
+
+/**
+ * A broken stdout pipe reports EPIPE on the stream's `error` event after the write returned, and an
+ * unhandled `error` event ends the process. This scoped listener covers the worker's own writes from
+ * the ready line through the final shutdown line, drops only that observability line, and reports any
+ * other write error on stderr so an unrelated host failure is never silent.
+ */
+export function installStdoutErrorGuard(target: NodeJS.EventEmitter = process.stdout): () => void {
+  const onError = (err: NodeJS.ErrnoException): void => {
+    if (err?.code === "EPIPE") return;
+    const detail = `${err?.code ?? "unknown"}: ${err?.message ?? String(err)}`;
+    try {
+      process.stderr.write(`warden-s1-onnx-worker: stdout write failed (${detail})\n`);
+    } catch {
+      return;
+    }
+  };
+  target.on("error", onError);
+  return () => {
+    target.off("error", onError);
+  };
+}
+
+/**
+ * Lifecycle lines go to the explicit log path when the daemon passes one; a direct library call that
+ * supplies only `stateFile` keeps writing to the caller's stdout, as its captures expect.
+ */
+function createLifecycleSink(options: OnnxWorkerServerOptions): {
+  write: (line: string) => void;
+  flush: () => Promise<void>;
+  detach: () => void;
+} {
+  const logFile = options.logFile;
+  if (logFile !== undefined) {
+    const maxBytes = options.logMaxBytes ?? DAEMON_LOG_MAX_BYTES;
+    // A failed file append drops the line: it is never retried through the piped stdout.
+    return {
+      write: (line) => void appendLifecycleLine(logFile, line, maxBytes),
+      flush: () => Promise.resolve(),
+      detach: () => undefined,
+    };
   }
+  const detachGuard = installStdoutErrorGuard();
+  const inFlight = new Set<Promise<void>>();
+  return {
+    write: (line) => {
+      let settle: () => void = () => undefined;
+      const flushed = new Promise<void>((resolveP) => {
+        settle = resolveP;
+      });
+      inFlight.add(flushed);
+      const done = (): void => {
+        inFlight.delete(flushed);
+        settle();
+      };
+      try {
+        process.stdout.write(`${line}\n`, done);
+      } catch {
+        done();
+      }
+    },
+    // The last line's EPIPE is emitted on a later tick, so its write callback must land before the
+    // scoped listener is removed; a stalled pipe cannot hold up shutdown for longer than 250 ms.
+    flush: () => {
+      if (inFlight.size === 0) return Promise.resolve();
+      const written = Promise.allSettled([...inFlight]).then(() => undefined);
+      return Promise.race([written, new Promise<void>((resolveP) => setTimeout(resolveP, 250).unref())]);
+    },
+    detach: detachGuard,
+  };
 }
 
 function removeStateFileIfOwned(stateFile: string | undefined, instanceId: string): void {
@@ -3182,6 +3255,8 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
   const expectedAuth = token ? `Bearer ${token}` : "";
   let closed = false;
   let idleTimer: ReturnType<typeof setInterval> | null = null;
+  const lifecycleSink = createLifecycleSink(options);
+  const writeLifecycle = lifecycleSink.write;
 
   const server = createServer((req, res) => {
     void (async () => {
@@ -3235,6 +3310,7 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
       engine.requestsStarted += 1;
       const lifecycle = {
         engine,
+        write: writeLifecycle,
         requestId,
         route,
         method,
@@ -3325,7 +3401,9 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
     closed = true;
     const shutdownReason = SHUTDOWN_REASONS.has(reason) ? reason : "unknown";
     engine.lastShutdownReason = shutdownReason;
-    emitLifecycleEvent({ engine, event: "shutdown", reason: shutdownReason });
+    emitLifecycleEvent({ engine, write: writeLifecycle, event: "shutdown", reason: shutdownReason });
+    await lifecycleSink.flush();
+    lifecycleSink.detach();
     if (idleTimer !== null) {
       clearInterval(idleTimer);
       idleTimer = null;
@@ -3339,13 +3417,18 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
     removeStateFileIfOwned(pidFile, instanceId);
   };
 
-  await new Promise<void>((resolveP, rejectP) => {
-    server.once("error", rejectP);
-    server.listen(port, host, () => {
-      server.off("error", rejectP);
-      resolveP();
+  try {
+    await new Promise<void>((resolveP, rejectP) => {
+      server.once("error", rejectP);
+      server.listen(port, host, () => {
+        server.off("error", rejectP);
+        resolveP();
+      });
     });
-  });
+  } catch (err) {
+    lifecycleSink.detach();
+    throw err;
+  }
 
   const addr = server.address();
   const boundPort = typeof addr === "object" && addr ? addr.port : port;
@@ -3417,6 +3500,8 @@ function parseCliArgs(argv: readonly string[]): OnnxWorkerServerOptions {
   let stateFile: string | undefined;
   let stepDelayMs: number | undefined;
   let threads: number | undefined;
+  let logFile: string | undefined;
+  let logMaxBytes: number | undefined;
 
   for (let i = 2; i < argv.length; i++) {
     const flag = argv[i];
@@ -3437,6 +3522,8 @@ function parseCliArgs(argv: readonly string[]): OnnxWorkerServerOptions {
     else if (flag === "--state-file") stateFile = next();
     else if (flag === "--step-delay-ms") stepDelayMs = Number(next());
     else if (flag === "--threads") threads = Number(next());
+    else if (flag === "--log-file") logFile = next();
+    else if (flag === "--log-max-bytes") logMaxBytes = Number(next());
   }
 
   return {
@@ -3456,6 +3543,8 @@ function parseCliArgs(argv: readonly string[]): OnnxWorkerServerOptions {
     ...(stateFile !== undefined ? { stateFile } : {}),
     ...(stepDelayMs !== undefined ? { stepDelayMs } : {}),
     ...(threads !== undefined ? { threads } : {}),
+    ...(logFile !== undefined ? { logFile } : {}),
+    ...(logMaxBytes !== undefined && Number.isFinite(logMaxBytes) ? { logMaxBytes } : {}),
   };
 }
 
@@ -3469,20 +3558,24 @@ if (isMain) {
       };
       process.on("SIGTERM", () => onSignal("sigterm"));
       process.on("SIGINT", () => onSignal("sigint"));
-      process.stdout.write(
-        `${JSON.stringify({
-          ready: true,
-          pid: process.pid,
-          instanceId: handle.instanceId,
-          host: handle.host,
-          port: handle.port,
-          url: handle.url,
-          runtime: "onnx",
-          modelId: handle.engine.modelId,
-          modelDir: handle.engine.modelDir,
-          idleShutdownSec: handle.engine.idleShutdownSec,
-        })}\n`,
-      );
+      const readyLine = `${JSON.stringify({
+        ready: true,
+        pid: process.pid,
+        instanceId: handle.instanceId,
+        host: handle.host,
+        port: handle.port,
+        url: handle.url,
+        runtime: "onnx",
+        modelId: handle.engine.modelId,
+        modelDir: handle.engine.modelDir,
+        idleShutdownSec: handle.engine.idleShutdownSec,
+      })}\n`;
+      try {
+        process.stdout.write(readyLine);
+      } catch {
+        // The ready line is observability only: a closed stdout must not end a listening worker.
+        return;
+      }
     })
     .catch((err) => {
       process.stderr.write(`warden-s1-onnx-worker failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`);
