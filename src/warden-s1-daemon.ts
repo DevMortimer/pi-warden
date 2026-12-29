@@ -1,7 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  accessSync,
   closeSync,
+  constants,
   existsSync,
   mkdirSync,
   openSync,
@@ -16,7 +18,7 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileAtomicSync } from "./atomic.js";
 import { materializeMlxDaemonScript } from "./warden-s1-mlx-worker.js";
@@ -617,15 +619,63 @@ function releaseSpawnLock(lock: LockHandle): void {
   }
 }
 
-function resolveOnnxWorkerSpawnSpec(): { command: string; prefixArgs: string[] } {
+const NODE_BIN_ENV = "PI_WARDEN_NODE_BIN";
+
+function isNodeBinary(binPath: string): boolean {
+  const name = basename(binPath).toLowerCase();
+  return name === "node" || name === "nodejs" || name === "node.exe" || name === "nodejs.exe";
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findNodeOnPath(): string | undefined {
+  const names = process.platform === "win32" ? ["node.exe"] : ["node", "nodejs"];
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The runtime that executes the ONNX worker. `process.execPath` is the host executable, and a compiled Pi,
+ * Bun, or Deno host parses the worker's flags as its own CLI options and exits 1, so only a real Node runs it.
+ */
+function resolveWorkerNodeBin(execPath: string, workerPath: string): string {
+  const override = process.env[NODE_BIN_ENV]?.trim();
+  if (override) {
+    if (isExecutableFile(override)) return override;
+    throw new Error(`${NODE_BIN_ENV} does not name an executable file: ${override} (worker: ${workerPath})`);
+  }
+  if (isNodeBinary(execPath)) return execPath;
+  const found = findNodeOnPath();
+  if (found) return found;
+  throw new Error(
+    `Warden-S1 ONNX worker needs a Node.js executable, but the host runs ${execPath} and none is on PATH. `
+      + `Set ${NODE_BIN_ENV} to a Node.js executable that runs ${workerPath}.`,
+  );
+}
+
+function resolveOnnxWorkerEntrypoint(): { entryPath: string; prefixArgs: string[] } {
   const here = dirname(fileURLToPath(import.meta.url));
   const siblingJs = join(here, "warden-s1-onnx-worker.js");
   if (existsSync(siblingJs)) {
-    return { command: process.execPath, prefixArgs: [siblingJs] };
+    return { entryPath: siblingJs, prefixArgs: [siblingJs] };
   }
   const distJs = resolve(here, "../dist/warden-s1-onnx-worker.js");
   if (existsSync(distJs)) {
-    return { command: process.execPath, prefixArgs: [distJs] };
+    return { entryPath: distJs, prefixArgs: [distJs] };
   }
   const siblingTs = join(here, "warden-s1-onnx-worker.ts");
   if (existsSync(siblingTs)) {
@@ -635,9 +685,14 @@ function resolveOnnxWorkerSpawnSpec(): { command: string; prefixArgs: string[] }
     } catch {
       // Fall back to bare specifier when tsx is resolved from cwd.
     }
-    return { command: process.execPath, prefixArgs: ["--import", tsxSpec, siblingTs] };
+    return { entryPath: siblingTs, prefixArgs: ["--import", tsxSpec, siblingTs] };
   }
   throw new Error(`Warden-S1 ONNX worker entrypoint not found near ${here}`);
+}
+
+function resolveOnnxWorkerSpawnSpec(): { command: string; prefixArgs: string[] } {
+  const entry = resolveOnnxWorkerEntrypoint();
+  return { command: resolveWorkerNodeBin(process.execPath, entry.entryPath), prefixArgs: entry.prefixArgs };
 }
 
 function readLogTail(logPath: string, maxChars = 1500): string {
