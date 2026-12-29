@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2259,6 +2259,251 @@ test("ONNX daemon evaluates stateless standalone rules checks without evicting L
     assert.equal(after.cache_misses, 1, "stateless rules must incur 0 extra cache misses");
   } finally {
     await stopWardenS1Daemon(stateDir, 3000).catch(() => undefined);
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+interface HostRuntimeSandbox {
+  readonly dir: string;
+  readonly hostExecPath: string;
+  readonly hostMarker: string;
+  readonly nodeDir: string;
+  readonly nodeWrapper: string;
+  readonly wrapperMarker: string;
+  readonly emptyDir: string;
+  readonly realNodeBin: string;
+}
+
+/**
+ * A non-Node host executable that fails exactly as compiled Pi 1.12.0 does on worker flags, a PATH folder
+ * holding only Node, an empty PATH folder, and a Node wrapper that records its own use.
+ */
+function makeHostRuntimeSandbox(): HostRuntimeSandbox {
+  const dir = makeTempDir("ws1-hostrt-");
+  const realNodeBin = process.execPath;
+  const hostMarker = join(dir, "host-executed");
+  const hostExecPath = join(dir, "pi");
+  writeFileSync(
+    hostExecPath,
+    [
+      "#!/bin/sh",
+      `printf 'ran\n' > ${JSON.stringify(hostMarker)}`,
+      "echo 'Error: Unknown options: --host, --port, --state-dir, --token' >&2",
+      "exit 1",
+      "",
+    ].join("\n"),
+  );
+  chmodSync(hostExecPath, 0o755);
+
+  const nodeDir = join(dir, "node-bin");
+  mkdirSync(nodeDir, { recursive: true });
+  symlinkSync(realNodeBin, join(nodeDir, process.platform === "win32" ? "node.exe" : "node"));
+
+  const wrapperMarker = join(dir, "wrapper-executed");
+  const nodeWrapper = join(dir, "custom-node");
+  writeFileSync(
+    nodeWrapper,
+    [
+      "#!/bin/sh",
+      `printf 'ran\n' > ${JSON.stringify(wrapperMarker)}`,
+      `exec ${JSON.stringify(realNodeBin)} "$@"`,
+      "",
+    ].join("\n"),
+  );
+  chmodSync(nodeWrapper, 0o755);
+
+  const emptyDir = join(dir, "empty-path");
+  mkdirSync(emptyDir, { recursive: true });
+  return { dir, hostExecPath, hostMarker, nodeDir, nodeWrapper, wrapperMarker, emptyDir, realNodeBin };
+}
+
+function setEnvValue(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+async function evaluateProbe(ep: Awaited<ReturnType<typeof ensureWardenS1Daemon>>, sessionId: string): Promise<void> {
+  const res = await daemonEvaluate(
+    ep,
+    { state: "## Turn 0\nWorker runtime check.", questions: { ok: { type: "noul", instructions: "Healthy?" } } },
+    { sessionId },
+  );
+  assert.equal(res.s1.runtime, "onnx");
+}
+
+test("ensureWardenS1Daemon runs the ONNX worker on Node when the host executable is a compiled Pi", { skip: process.platform === "win32" }, async () => {
+  const sandbox = makeHostRuntimeSandbox();
+  const stateDir = makeTempDir("ws1-compiled-host-");
+  const savedExecPath = process.execPath;
+  const savedPath = process.env.PATH;
+  const savedNodeBin = process.env.PI_WARDEN_NODE_BIN;
+  try {
+    delete process.env.PI_WARDEN_NODE_BIN;
+    process.execPath = sandbox.hostExecPath;
+    process.env.PATH = sandbox.nodeDir;
+
+    const ep = await ensureWardenS1Daemon({
+      runtime: "onnx",
+      mockWeights: true,
+      stateDir,
+      idleShutdownSec: 60,
+      startupTimeoutMs: 20_000,
+    });
+    try {
+      assert.equal(isPidAlive(ep.pid), true);
+      await evaluateProbe(ep, "compiled-host");
+      assert.equal(existsSync(sandbox.hostMarker), false, "the compiled host executable must never launch the worker");
+      const log = existsSync(daemonLogPath(stateDir)) ? readFileSync(daemonLogPath(stateDir), "utf8") : "";
+      assert.equal(log.includes("Unknown options"), false, `daemon log holds the host CLI error:\n${log.slice(-600)}`);
+    } finally {
+      await stopWardenS1Daemon(stateDir, 5000).catch(() => undefined);
+    }
+  } finally {
+    process.execPath = savedExecPath;
+    setEnvValue("PATH", savedPath);
+    setEnvValue("PI_WARDEN_NODE_BIN", savedNodeBin);
+    rmSync(sandbox.dir, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("ensureWardenS1Daemon keeps process.execPath when the host is Node and never needs node on PATH", { skip: process.platform === "win32" }, async () => {
+  const sandbox = makeHostRuntimeSandbox();
+  const stateDir = makeTempDir("ws1-node-host-");
+  const savedExecPath = process.execPath;
+  const savedPath = process.env.PATH;
+  const savedNodeBin = process.env.PI_WARDEN_NODE_BIN;
+  try {
+    delete process.env.PI_WARDEN_NODE_BIN;
+    process.execPath = sandbox.realNodeBin;
+    process.env.PATH = sandbox.emptyDir;
+
+    const ep = await ensureWardenS1Daemon({
+      runtime: "onnx",
+      mockWeights: true,
+      stateDir,
+      idleShutdownSec: 60,
+      startupTimeoutMs: 20_000,
+    });
+    try {
+      await evaluateProbe(ep, "node-host");
+    } finally {
+      await stopWardenS1Daemon(stateDir, 5000).catch(() => undefined);
+    }
+  } finally {
+    process.execPath = savedExecPath;
+    setEnvValue("PATH", savedPath);
+    setEnvValue("PI_WARDEN_NODE_BIN", savedNodeBin);
+    rmSync(sandbox.dir, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("PI_WARDEN_NODE_BIN wins over a Node process.execPath and over PATH", { skip: process.platform === "win32" }, async () => {
+  const sandbox = makeHostRuntimeSandbox();
+  const stateDir = makeTempDir("ws1-node-override-");
+  const savedExecPath = process.execPath;
+  const savedPath = process.env.PATH;
+  const savedNodeBin = process.env.PI_WARDEN_NODE_BIN;
+  try {
+    process.execPath = sandbox.realNodeBin;
+    process.env.PATH = sandbox.emptyDir;
+    process.env.PI_WARDEN_NODE_BIN = `  ${sandbox.nodeWrapper}  `;
+
+    const ep = await ensureWardenS1Daemon({
+      runtime: "onnx",
+      mockWeights: true,
+      stateDir,
+      idleShutdownSec: 60,
+      startupTimeoutMs: 20_000,
+    });
+    try {
+      await evaluateProbe(ep, "node-override");
+      assert.equal(existsSync(sandbox.wrapperMarker), true, "PI_WARDEN_NODE_BIN must be the runtime that starts the worker");
+    } finally {
+      await stopWardenS1Daemon(stateDir, 5000).catch(() => undefined);
+    }
+  } finally {
+    process.execPath = savedExecPath;
+    setEnvValue("PATH", savedPath);
+    setEnvValue("PI_WARDEN_NODE_BIN", savedNodeBin);
+    rmSync(sandbox.dir, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("an empty PI_WARDEN_NODE_BIN means unset and the compiled host falls back to node on PATH", { skip: process.platform === "win32" }, async () => {
+  const sandbox = makeHostRuntimeSandbox();
+  const stateDir = makeTempDir("ws1-node-empty-override-");
+  const savedExecPath = process.execPath;
+  const savedPath = process.env.PATH;
+  const savedNodeBin = process.env.PI_WARDEN_NODE_BIN;
+  try {
+    process.execPath = sandbox.hostExecPath;
+    process.env.PATH = sandbox.nodeDir;
+    process.env.PI_WARDEN_NODE_BIN = "   ";
+
+    const ep = await ensureWardenS1Daemon({
+      runtime: "onnx",
+      mockWeights: true,
+      stateDir,
+      idleShutdownSec: 60,
+      startupTimeoutMs: 20_000,
+    });
+    try {
+      await evaluateProbe(ep, "empty-override");
+      assert.equal(existsSync(sandbox.hostMarker), false);
+    } finally {
+      await stopWardenS1Daemon(stateDir, 5000).catch(() => undefined);
+    }
+  } finally {
+    process.execPath = savedExecPath;
+    setEnvValue("PATH", savedPath);
+    setEnvValue("PI_WARDEN_NODE_BIN", savedNodeBin);
+    rmSync(sandbox.dir, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("a compiled host with no Node fails with an actionable PI_WARDEN_NODE_BIN error and never runs the host executable", { skip: process.platform === "win32" }, async () => {
+  const sandbox = makeHostRuntimeSandbox();
+  const stateDir = makeTempDir("ws1-no-node-");
+  const savedExecPath = process.execPath;
+  const savedPath = process.env.PATH;
+  const savedNodeBin = process.env.PI_WARDEN_NODE_BIN;
+  try {
+    delete process.env.PI_WARDEN_NODE_BIN;
+    process.execPath = sandbox.hostExecPath;
+    process.env.PATH = sandbox.emptyDir;
+
+    await assert.rejects(
+      ensureWardenS1Daemon({ runtime: "onnx", mockWeights: true, stateDir, startupTimeoutMs: 5000 }),
+      (err: Error) => {
+        assert.match(err.message, /PI_WARDEN_NODE_BIN/, `error must name PI_WARDEN_NODE_BIN: ${err.message}`);
+        assert.match(err.message, /warden-s1-onnx-worker/, `error must name the worker path: ${err.message}`);
+        assert.match(err.message, /node/i, `error must name Node: ${err.message}`);
+        return true;
+      },
+    );
+    assert.equal(existsSync(sandbox.hostMarker), false, "the host executable must never launch the worker");
+    assert.equal(existsSync(daemonMetadataPath(stateDir)), false, "a failed resolution must not leave daemon metadata");
+
+    const missing = join(sandbox.emptyDir, "no-such-node");
+    process.env.PI_WARDEN_NODE_BIN = missing;
+    await assert.rejects(
+      ensureWardenS1Daemon({ runtime: "onnx", mockWeights: true, stateDir, startupTimeoutMs: 5000 }),
+      (err: Error) => {
+        assert.match(err.message, /PI_WARDEN_NODE_BIN/, err.message);
+        assert.ok(err.message.includes(missing), `error must name the bad override: ${err.message}`);
+        return true;
+      },
+    );
+    assert.equal(existsSync(sandbox.hostMarker), false);
+  } finally {
+    process.execPath = savedExecPath;
+    setEnvValue("PATH", savedPath);
+    setEnvValue("PI_WARDEN_NODE_BIN", savedNodeBin);
+    rmSync(sandbox.dir, { recursive: true, force: true });
     rmSync(stateDir, { recursive: true, force: true });
   }
 });

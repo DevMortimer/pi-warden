@@ -178,6 +178,13 @@ export interface DaemonStats {
   readonly swap_ms_p95: number;
   readonly latency_ms_p50: number;
   readonly latency_ms_p95: number;
+  readonly queue_pending: number;
+  readonly queue_running: number;
+  readonly last_activity_at: string | null;
+  readonly requests_started: number;
+  readonly requests_finished: number;
+  readonly client_disconnects: number;
+  readonly last_shutdown_reason: string | null;
 }
 
 const QWEN_PRETOKEN_RE =
@@ -2088,9 +2095,14 @@ class PriorityTaskQueue {
   private running = false;
   inFlight = 0;
   lastActivityAt = performance.now();
+  lastActivityWallAt = Date.now();
 
   get pendingCount(): number {
     return this.high.length + this.low.length;
+  }
+
+  get isRunning(): boolean {
+    return this.running;
   }
 
   idleSeconds(): number {
@@ -2121,6 +2133,7 @@ class PriorityTaskQueue {
         if (next.isInference) {
           this.inFlight += 1;
           this.lastActivityAt = performance.now();
+          this.lastActivityWallAt = Date.now();
         }
         try {
           const result = await next.fn();
@@ -2131,6 +2144,7 @@ class PriorityTaskQueue {
           if (next.isInference) {
             this.inFlight = Math.max(0, this.inFlight - 1);
             this.lastActivityAt = performance.now();
+            this.lastActivityWallAt = Date.now();
           }
         }
       }
@@ -2193,6 +2207,10 @@ export class WardenS1OnnxEngine {
 
   requestsServed = 0;
   prewarmsServed = 0;
+  requestsStarted = 0;
+  requestsFinished = 0;
+  clientDisconnects = 0;
+  lastShutdownReason: string | null = null;
   cacheExactHits = 0;
   cacheDeltaHits = 0;
   cacheBoundaryHealedHits = 0;
@@ -2947,6 +2965,13 @@ export class WardenS1OnnxEngine {
       swap_ms_p95: percentile(swaps, 95),
       latency_ms_p50: percentile(lats, 50),
       latency_ms_p95: percentile(lats, 95),
+      queue_pending: this.queue.pendingCount,
+      queue_running: this.queue.isRunning ? 1 : 0,
+      last_activity_at: new Date(this.queue.lastActivityWallAt).toISOString(),
+      requests_started: this.requestsStarted,
+      requests_finished: this.requestsFinished,
+      client_disconnects: this.clientDisconnects,
+      last_shutdown_reason: this.lastShutdownReason,
     };
   }
 }
@@ -2979,7 +3004,7 @@ export interface OnnxWorkerServerHandle {
   readonly url: string;
   readonly token: string;
   readonly instanceId: string;
-  readonly close: () => Promise<void>;
+  readonly close: (reason?: string) => Promise<void>;
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -3019,16 +3044,83 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+  requestId?: string,
+): void {
   const raw = Buffer.from(JSON.stringify(body), "utf8");
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Content-Length", String(raw.byteLength));
-  res.setHeader("x-typesafe-request-id", `ws1-${randomBytes(6).toString("hex")}`);
+  res.setHeader("x-typesafe-request-id", requestId ?? `ws1-${randomBytes(6).toString("hex")}`);
   if (extraHeaders) {
     for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
   }
   res.end(raw);
+}
+
+/** Routes a lifecycle line may name; any other path is logged as `unknown` so no request URL text reaches the log. */
+const LIFECYCLE_ROUTES = new Set([
+  "/v1/systemone",
+  "/v1/evaluate",
+  "/v1/prewarm",
+  "/v1/salience",
+  "/admin/reset_cache",
+  "/admin/evict_to_disk",
+  "/admin/drop_session",
+  "/admin/shutdown",
+]);
+
+const SHUTDOWN_REASONS = new Set(["idle_timeout", "admin_shutdown", "sigterm", "sigint", "api_close"]);
+
+type LifecycleEvent = "request_start" | "request_finish" | "client_disconnect" | "shutdown";
+
+interface LifecycleEventInput {
+  readonly engine: WardenS1OnnxEngine;
+  readonly event: LifecycleEvent;
+  readonly requestId?: string;
+  readonly route?: string;
+  readonly method?: string;
+  readonly status?: number;
+  readonly durationMs?: number;
+  readonly sessionId?: string;
+  readonly reason?: string;
+}
+
+/** A session identifier is only ever logged as a short hash; the raw value never reaches the log. */
+function sessionRefOf(sessionId: string): string {
+  return `h${createHash("sha256").update(sessionId, "utf8").digest("hex").slice(0, 12)}`;
+}
+
+function emitLifecycleEvent(input: LifecycleEventInput): void {
+  const { engine } = input;
+  const line = {
+    ts: new Date().toISOString(),
+    pid: process.pid,
+    instance_id: engine.instanceId,
+    event: input.event,
+    ...(input.requestId !== undefined ? { request_id: input.requestId } : {}),
+    ...(input.route !== undefined ? { route: input.route } : {}),
+    ...(input.method !== undefined ? { method: input.method } : {}),
+    ...(input.status !== undefined ? { status: input.status } : {}),
+    ...(input.durationMs !== undefined ? { duration_ms: Number(input.durationMs.toFixed(2)) } : {}),
+    ...(input.sessionId !== undefined ? { session_ref: sessionRefOf(input.sessionId) } : {}),
+    ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    queue_pending: engine.queue.pendingCount,
+    queue_running: engine.queue.isRunning ? 1 : 0,
+    idle_sec: Number(engine.idleSeconds().toFixed(2)),
+    requests_started: engine.requestsStarted,
+    requests_finished: engine.requestsFinished,
+    client_disconnects: engine.clientDisconnects,
+  };
+  try {
+    process.stdout.write(`${JSON.stringify(line)}\n`);
+  } catch {
+    // Observability must never interrupt a request or shutdown.
+  }
 }
 
 function removeStateFileIfOwned(stateFile: string | undefined, instanceId: string): void {
@@ -3137,18 +3229,46 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
         return;
       }
 
+      const requestId = `ws1-${randomBytes(6).toString("hex")}`;
+      const route = LIFECYCLE_ROUTES.has(path) ? path : "unknown";
+      const startedAt = performance.now();
+      engine.requestsStarted += 1;
+      const lifecycle = {
+        engine,
+        requestId,
+        route,
+        method,
+        ...(explicitSid !== undefined ? { sessionId: explicitSid } : {}),
+      };
+      emitLifecycleEvent({ ...lifecycle, event: "request_start" });
+      let disconnectLogged = false;
+      // A disconnect is observed only: the queued task still runs to completion and the counters stay untouched.
+      const onClientDisconnect = (): void => {
+        if (disconnectLogged || res.writableFinished) return;
+        disconnectLogged = true;
+        engine.clientDisconnects += 1;
+        emitLifecycleEvent({ ...lifecycle, event: "client_disconnect" });
+      };
+      req.once("aborted", onClientDisconnect);
+      res.once("close", onClientDisconnect);
+      const reply = (status: number, payload: unknown, extraHeaders?: Record<string, string>): void => {
+        sendJson(res, status, payload, extraHeaders, requestId);
+        engine.requestsFinished += 1;
+        emitLifecycleEvent({ ...lifecycle, event: "request_finish", status, durationMs: performance.now() - startedAt });
+      };
+
       let body: Record<string, unknown>;
       try {
         body = await readJsonBody(req);
       } catch (err) {
-        sendJson(res, 400, { error: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}` });
+        reply(400, { error: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}` });
         return;
       }
 
       try {
         if (path === "/v1/systemone" || path === "/v1/evaluate") {
           const { response, telemetry } = await engine.evaluate(body, explicitSid);
-          sendJson(res, 200, response, {
+          reply(200, response, {
             "X-Warden-S1-Latency-Ms": String(telemetry.total_ms),
             "X-Warden-S1-Swap-Ms": String(telemetry.swap_ms),
             "X-Warden-S1-Page-Tier": String(telemetry.page_tier),
@@ -3159,50 +3279,53 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
           return;
         }
         if (path === "/v1/prewarm") {
-          sendJson(res, 200, await engine.prewarm(body, explicitSid));
+          reply(200, await engine.prewarm(body, explicitSid));
           return;
         }
         if (path === "/v1/salience") {
-          sendJson(res, 200, await engine.salience(body, explicitSid));
+          reply(200, await engine.salience(body, explicitSid));
           return;
         }
         if (path === "/admin/reset_cache") {
-          sendJson(res, 200, await engine.resetCache());
+          reply(200, await engine.resetCache());
           return;
         }
         if (path === "/admin/evict_to_disk") {
           const targetSid = typeof body.session_id === "string" ? body.session_id : null;
-          sendJson(res, 200, await engine.evictToDisk(targetSid));
+          reply(200, await engine.evictToDisk(targetSid));
           return;
         }
         if (path === "/admin/drop_session") {
           const targetSid = (typeof body.session_id === "string" ? body.session_id : undefined) ?? explicitSid;
           if (!targetSid) {
-            sendJson(res, 422, { error: "session_id is required" });
+            reply(422, { error: "session_id is required" });
             return;
           }
-          sendJson(res, 200, await engine.dropSession(targetSid));
+          reply(200, await engine.dropSession(targetSid));
           return;
         }
         if (path === "/admin/shutdown") {
-          sendJson(res, 200, { shutting_down: true });
+          reply(200, { shutting_down: true });
           setImmediate(() => {
-            void close();
+            void close("admin_shutdown");
           });
           return;
         }
-        sendJson(res, 404, { error: `Not found: ${path}` });
+        reply(404, { error: `Not found: ${path}` });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const isClientErr = /required|non-empty|Unsupported|not found in cache/i.test(msg);
-        sendJson(res, isClientErr ? 422 : 500, { error: msg });
+        reply(isClientErr ? 422 : 500, { error: msg });
       }
     })();
   });
 
-  const close = async (): Promise<void> => {
+  const close = async (reason: string = "api_close"): Promise<void> => {
     if (closed) return;
     closed = true;
+    const shutdownReason = SHUTDOWN_REASONS.has(reason) ? reason : "unknown";
+    engine.lastShutdownReason = shutdownReason;
+    emitLifecycleEvent({ engine, event: "shutdown", reason: shutdownReason });
     if (idleTimer !== null) {
       clearInterval(idleTimer);
       idleTimer = null;
@@ -3232,7 +3355,7 @@ export async function startOnnxWorkerServer(options: OnnxWorkerServerOptions): P
     const pollMs = Math.max(100, Math.min(1000, Math.floor((idleShutdownSec * 1000) / 4)));
     idleTimer = setInterval(() => {
       if (engine.idleSeconds() >= idleShutdownSec) {
-        void close();
+        void close("idle_timeout");
       }
     }, pollMs);
     idleTimer.unref();
@@ -3341,11 +3464,11 @@ if (isMain) {
   const opts = parseCliArgs(process.argv);
   startOnnxWorkerServer(opts)
     .then((handle) => {
-      const onSignal = (): void => {
-        void handle.close().finally(() => process.exit(0));
+      const onSignal = (reason: "sigterm" | "sigint"): void => {
+        void handle.close(reason).finally(() => process.exit(0));
       };
-      process.on("SIGTERM", onSignal);
-      process.on("SIGINT", onSignal);
+      process.on("SIGTERM", () => onSignal("sigterm"));
+      process.on("SIGINT", () => onSignal("sigint"));
       process.stdout.write(
         `${JSON.stringify({
           ready: true,
