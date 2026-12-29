@@ -594,6 +594,9 @@ function capDescription(candidate: Candidate): { candidate: Candidate; overLimit
 
 /* ─── Error classification ──────────────────────────────────────────── */
 
+/** What a judge call that hit the shared deadline reports, whether the request never went out or never answered. */
+const JUDGE_TIMEOUT_MESSAGE = "timeout";
+
 /** Classify an assessment error into a safe category (spec §6: never exception bodies). */
 function classifyError(err: unknown): string {
   if (err && typeof err === "object" && "code" in err) {
@@ -771,6 +774,9 @@ export async function assess(
 
     const remaining = deadline - (deps.now?.() ?? Date.now());
     if (remaining <= 0) {
+      // The deadline passed before this chunk went out. Record it as the timeout it is: leaving judgeError
+      // null made an expired deadline indistinguishable from a judge that answered nothing.
+      judgeError.value = { message: JUDGE_TIMEOUT_MESSAGE, category: classifyError(new Error(JUDGE_TIMEOUT_MESSAGE)) };
       fail();
       return;
     }
@@ -780,7 +786,7 @@ export async function assess(
     try {
       const result = await Promise.race([
         j.evaluate({ state, questions }),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), remaining)),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error(JUDGE_TIMEOUT_MESSAGE)), remaining)),
       ]);
       answers = result.answers;
       state_.requestCount++;
