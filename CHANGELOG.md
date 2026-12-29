@@ -8,6 +8,18 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.13
+
+### Fixed
+
+- **ONNX worker startup on compiled Pi hosts:** the Warden-S1 ONNX worker now runs on a real Node executable when Pi itself is a compiled binary, instead of passing the worker's flags to Pi's own command-line parser. `PI_WARDEN_NODE_BIN` is the explicit override, followed by Node's `process.execPath` and then Node on `PATH`; an unusable override or a host with no Node produces an actionable error.
+- **ONNX request lifecycle and shutdown observability:** the daemon log now carries bounded JSON lines for non-GET request start, finish, and client disconnect, plus shutdown reasons including idle timeout, admin shutdown, SIGTERM, and SIGINT. `/health` and `/stats` add queue state, wall-clock last activity, request counters, and the last shutdown reason. Logging is fail-open, session ids are hashed, routine GET probes stay silent, and cancellation, idle defaults, provider selection, and shared-daemon behavior are unchanged.
+- **Pre-request judge deadlines are reported as timeouts:** when the shared deadline has already passed before a conscience batch goes out, the result now records `skipReason: "error"` with `errorCategory: "timeout"` instead of looking like a judge that answered nothing. Both deadline tests use an injected clock rather than depending on the host scheduler.
+
+### Changed
+
+- **pi-typesafe 0.19.2:** upgraded from 0.19.1, with no unrelated lockfile changes.
+
 ## 2.21.12
 
 ### Fixed
