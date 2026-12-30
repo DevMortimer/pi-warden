@@ -5,6 +5,8 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, utimes, 
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { after, before, beforeEach, test, type TestContext } from "node:test";
 import { createEventBus, DefaultResourceLoader, SettingsManager, type EventBus } from "@earendil-works/pi-coding-agent";
 import { createTypeSafe, DECISIONS_BACKENDS } from "pi-typesafe";
@@ -8478,4 +8480,217 @@ test("providers.stateful leaves the context hook unmasked for the declared provi
   assert.equal(await fire("context", { messages }, context({ model: { provider: "mistral-bridge", id: "m" } })), undefined, "a stateful provider's history is returned unmasked");
   const masked = await fire("context", { messages }, context({ model: { provider: "anthropic", id: "m" } })) as { messages?: Array<{ content?: Array<{ type: string; text?: string }> }> } | undefined;
   assert.match(masked?.messages?.[2]?.content?.[0]?.text ?? "", /earlier tool image/, "another provider is masked as before");
+});
+
+
+interface FakePrewarmRecord {
+  body: { state: string; chunks?: unknown[] };
+  at: number;
+  aborted: boolean;
+  abortedAt?: number;
+  completed: boolean;
+  abortWaiters: Array<() => void>;
+}
+
+async function startFakeLocalDaemon(
+  cacheDir: string,
+  onPrewarm: (record: FakePrewarmRecord, response: ServerResponse, request: IncomingMessage) => void,
+  t: TestContext,
+) {
+  const instanceId = `s1-test-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const token = "test-local-token";
+  const systemoneBodies: Array<Record<string, unknown>> = [];
+  const prewarmRequests: FakePrewarmRecord[] = [];
+  const prewarmWaiters: Array<() => void> = [];
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (pathname === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", instance_id: instanceId }));
+      return;
+    }
+    const chunks: Buffer[] = [];
+    req.on("data", chunk => chunks.push(chunk as Buffer));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+      if (pathname === "/v1/systemone") {
+        systemoneBodies.push(body);
+        const questions = (body.questions ?? {}) as Record<string, { type: string; criteria?: Record<string, unknown> }>;
+        const answers: Record<string, unknown> = {};
+        for (const [id, q] of Object.entries(questions)) {
+          if (q.type === "noul") answers[id] = { type: "noul", noul: 0.05 };
+          else if (q.type === "choice") {
+            const keys = Object.keys(q.criteria ?? {});
+            answers[id] = { type: "choice", choice: keys[0] ?? "first", confidence: 0.8, probabilities: {} };
+          } else answers[id] = { type: "score", score: 0, confidence: 0.8, probabilities: {} };
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ model: "warden-s1-mock", usage: { input_tokens: 10, output_tokens: 1 }, answers, s1: { cache_mode: "delta" } }));
+        return;
+      }
+      if (pathname === "/v1/prewarm") {
+        const record: FakePrewarmRecord = {
+          body: body as { state: string; chunks?: unknown[] },
+          at: Date.now(),
+          aborted: false,
+          completed: false,
+          abortWaiters: [],
+        };
+        prewarmRequests.push(record);
+        const markAborted = () => {
+          if (record.aborted) return;
+          record.aborted = true;
+          record.abortedAt = Date.now();
+          for (const waiter of record.abortWaiters.splice(0)) waiter();
+        };
+        req.on("aborted", markAborted);
+        res.on("close", () => { if (!res.writableEnded) markAborted(); });
+        onPrewarm(record, res, req);
+        for (const waiter of prewarmWaiters.splice(0)) waiter();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  await mkdir(cacheDir, { recursive: true });
+  await writeFile(join(cacheDir, "warden-s1-daemon.json"), JSON.stringify({
+    pid: process.pid,
+    instanceId,
+    host: "127.0.0.1",
+    port,
+    runtime: "onnx",
+    modelId: "warden-s1-752m-onnx-int4",
+    modelDir: "mock-weights",
+    startedAt: new Date().toISOString(),
+    idleShutdownSec: 1800,
+    token,
+  }));
+  const previousFetch = globalThis.fetch;
+  const serverUrl = `http://127.0.0.1:${port}`;
+  globalThis.fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith(serverUrl)) return originalFetch(input, init);
+    return previousFetch(input, init);
+  };
+  t.after(async () => {
+    globalThis.fetch = previousFetch;
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  const waitForPrewarm = async (count: number, timeoutMs = 5000): Promise<FakePrewarmRecord> => {
+    const deadline = Date.now() + timeoutMs;
+    while (prewarmRequests.length < count) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`timed out waiting for prewarm request ${count}`);
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for prewarm request ${count}`)), remaining);
+        prewarmWaiters.push(() => { clearTimeout(timer); resolve(); });
+      });
+    }
+    return prewarmRequests[count - 1]!;
+  };
+  const waitForAbort = async (record: FakePrewarmRecord, timeoutMs = 5000): Promise<number> => {
+    if (!record.aborted) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timed out waiting for prewarm abort")), timeoutMs);
+        record.abortWaiters.push(() => { clearTimeout(timer); resolve(); });
+      });
+    }
+    return record.abortedAt ?? Date.now();
+  };
+  return { systemoneBodies, prewarmRequests, waitForPrewarm, waitForAbort };
+}
+
+test("user config prewarmTimeoutMs reaches the session_start tracker, times out at the configured value, and a newer turn starts a fresh prewarm", async (t) => {
+  const cacheDir = join(temporary, "s1-cache-prewarm-timeout");
+  const savedCache = process.env.PI_WARDEN_CACHE_DIR;
+  const savedMock = process.env.PI_WARDEN_S1_MOCK_WEIGHTS;
+  process.env.PI_WARDEN_CACHE_DIR = cacheDir;
+  process.env.PI_WARDEN_S1_MOCK_WEIGHTS = "1";
+  t.after(() => {
+    if (savedCache === undefined) delete process.env.PI_WARDEN_CACHE_DIR; else process.env.PI_WARDEN_CACHE_DIR = savedCache;
+    if (savedMock === undefined) delete process.env.PI_WARDEN_S1_MOCK_WEIGHTS; else process.env.PI_WARDEN_S1_MOCK_WEIGHTS = savedMock;
+  });
+  let prewarmCount = 0;
+  const daemon = await startFakeLocalDaemon(cacheDir, (record, res) => {
+    prewarmCount += 1;
+    if (prewarmCount === 1) return;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, s1: { cache_mode: "delta" } }));
+    record.completed = true;
+  }, t);
+  await writeConfig(JSON.stringify({
+    typesafeBackend: "warden-s1",
+    notices: true,
+    localModel: { runtime: "onnx", prewarmTimeoutMs: 1000 },
+    rules: { enabled: false },
+    slop: { enabled: false },
+    done: { enabled: false },
+    stuck: { enabled: false },
+    cause: { enabled: false },
+    conscience: { enabled: false },
+    ...STACK_BAR,
+  }));
+  await newPrompt("first turn");
+  assert.equal(await toolCall("bash", { command: "touch s1-first.txt" }), undefined);
+  await toolResult("bash", { command: "touch s1-first.txt" }, "", false);
+  const first = await daemon.waitForPrewarm(1);
+  const abortedAt = await daemon.waitForAbort(first, 5000);
+  const elapsed = abortedAt - first.at;
+  assert.ok(elapsed >= 900, `prewarm must wait for the configured 1000 ms timeout, aborted after ${elapsed} ms`);
+  for (let i = 0; i < 3; i++) await new Promise<void>(resolve => setImmediate(resolve));
+  await newPrompt("second turn");
+  const second = await daemon.waitForPrewarm(2);
+  assert.equal(first.aborted, true, "the first background prewarm timed out");
+  assert.match(first.body.state, /first turn/);
+  assert.match(second.body.state, /second turn/);
+  assert.ok((second.body.chunks?.length ?? 0) > (first.body.chunks?.length ?? 0), "the newer turn prewarms the longer prefix");
+  assert.equal(second.aborted, false, "the newer prewarm was not cancelled by the old timed-out one");
+  assert.equal(second.completed, true, "the newer prewarm completed");
+});
+
+test("a foreground judged call completes while a slow background prewarm is still pending", async (t) => {
+  const cacheDir = join(temporary, "s1-cache-prewarm-foreground");
+  const savedCache = process.env.PI_WARDEN_CACHE_DIR;
+  const savedMock = process.env.PI_WARDEN_S1_MOCK_WEIGHTS;
+  process.env.PI_WARDEN_CACHE_DIR = cacheDir;
+  process.env.PI_WARDEN_S1_MOCK_WEIGHTS = "1";
+  t.after(() => {
+    if (savedCache === undefined) delete process.env.PI_WARDEN_CACHE_DIR; else process.env.PI_WARDEN_CACHE_DIR = savedCache;
+    if (savedMock === undefined) delete process.env.PI_WARDEN_S1_MOCK_WEIGHTS; else process.env.PI_WARDEN_S1_MOCK_WEIGHTS = savedMock;
+  });
+  let releasePrewarm: (() => void) | undefined;
+  const daemon = await startFakeLocalDaemon(cacheDir, (record, res) => {
+    releasePrewarm = () => {
+      if (res.writableEnded || res.destroyed) return;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, s1: { cache_mode: "delta" } }));
+      record.completed = true;
+    };
+  }, t);
+  await writeConfig(JSON.stringify({
+    typesafeBackend: "warden-s1",
+    notices: true,
+    localModel: { runtime: "onnx", prewarmTimeoutMs: 60_000 },
+    rules: { enabled: false },
+    slop: { enabled: false },
+    done: { enabled: false },
+    stuck: { enabled: false },
+    cause: { enabled: false },
+    conscience: { enabled: false },
+    ...STACK_BAR,
+  }));
+  await newPrompt("first turn");
+  assert.equal(await toolCall("bash", { command: "touch s1-judged-1.txt" }), undefined);
+  const judgedBefore = daemon.systemoneBodies.length;
+  await toolResult("bash", { command: "touch s1-judged-1.txt" }, "", false);
+  const slowPrewarm = await daemon.waitForPrewarm(1);
+  assert.equal(slowPrewarm.completed, false, "background prewarm is still pending");
+  const second = await toolCall("bash", { command: "touch s1-judged-2.txt" });
+  assert.equal(second, undefined, "the foreground judged call returned while the prewarm was pending");
+  assert.ok(daemon.systemoneBodies.length > judgedBefore, "the foreground judged call sent its own /v1/systemone request");
+  assert.equal(slowPrewarm.completed, false, "the background prewarm never finished before the judged call returned");
+  releasePrewarm?.();
 });

@@ -2015,7 +2015,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     s1SessionActive = false;
     s1Judge = undefined;
     s1Tracker.cancelPendingPrewarm();
-    s1Tracker = new WardenS1SessionTracker({ sessionId, prewarmEnabled: s1PrewarmActive, ...s1Wire });
+    s1Tracker = new WardenS1SessionTracker({ sessionId, prewarmEnabled: s1PrewarmActive, prewarmTimeoutMs: startupConfig.localModel.prewarmTimeoutMs, ...s1Wire });
     trialArm = "live";
     // A save the session that just ended queued can still land; it must be on disk before this one writes the same file.
     await holdLogWrite;

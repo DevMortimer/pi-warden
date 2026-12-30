@@ -572,6 +572,8 @@ export interface LocalModelConfig {
   cacheDir?: string;
   /** Inactivity timeout in seconds before the local Warden-S1 daemon shuts down (>= 10). */
   idleShutdownSec?: number;
+  /** Milliseconds a prewarm of the local daemon may take before it is abandoned (>= 1000). */
+  prewarmTimeoutMs?: number;
 }
 
 export interface WardenConfig {
@@ -652,6 +654,7 @@ export function defaultConfig(): WardenConfig {
       autoDownload: false,
       runtime: "auto",
       idleShutdownSec: 1800,
+      prewarmTimeoutMs: 15_000,
     },
     mode: "steer",
     timeoutMs: 5000,
@@ -1443,11 +1446,14 @@ function applyLocalModel(base: LocalModelConfig, raw: unknown): LocalModelConfig
     : base.cacheDir;
   const idleBase = base.idleShutdownSec ?? 1800;
   const idleShutdownSec = Math.max(10, positiveInteger(raw.idleShutdownSec, idleBase));
+  const prewarmBase = base.prewarmTimeoutMs ?? 15_000;
+  const prewarmTimeoutMs = Math.max(1000, positiveInteger(raw.prewarmTimeoutMs, prewarmBase));
   return {
     autoDownload: boolean(raw.autoDownload, base.autoDownload),
     runtime: isOption(raw.runtime, LOCAL_MODEL_RUNTIMES) ? raw.runtime : base.runtime,
     ...(cacheDir !== undefined ? { cacheDir } : {}),
     idleShutdownSec,
+    prewarmTimeoutMs,
   };
 }
 

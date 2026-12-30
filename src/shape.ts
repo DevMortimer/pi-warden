@@ -21,7 +21,7 @@ const maskOff = () => ({ ...off, epochTurns: 8, keepRecentTurns: 6, minSweepByte
 const taintOff = () => ({ ...off, holdTrifecta: false, holdSecretEgress: false, holdInjectionEgress: false, jevDeclassify: false, warnUntrustedHttpWrite: false, allowHosts: [] as string[], trustedMcpSourceServers: [] as string[], trustedMcpSinkServers: [] as string[] });
 // No provider is stateful until the user declares one: a stale config module declares none, as before the section existed.
 const providersOff = () => ({ stateful: [] as string[] });
-const localModelOff = () => ({ autoDownload: false, runtime: "auto" as const, idleShutdownSec: 1800 });
+const localModelOff = () => ({ autoDownload: false, runtime: "auto" as const, idleShutdownSec: 1800, prewarmTimeoutMs: 15_000 });
 // A stale config module hands back either its own resolution or a raw value; both end up resolved here.
 const resolveSetting = (source: Partial<WardenConfig>) => source.backendRefusal !== undefined
   ? { typesafeBackend: source.typesafeBackend, backendRefusal: source.backendRefusal }
@@ -199,6 +199,9 @@ export function completeConfig(loaded: Partial<WardenConfig> | undefined): Shape
   }
   if (typeof config.localModel.idleShutdownSec !== "number" || !Number.isSafeInteger(config.localModel.idleShutdownSec) || config.localModel.idleShutdownSec < 10) {
     config.localModel = { ...config.localModel, idleShutdownSec: 1800 };
+  }
+  if (typeof config.localModel.prewarmTimeoutMs !== "number" || !Number.isSafeInteger(config.localModel.prewarmTimeoutMs) || config.localModel.prewarmTimeoutMs < 1000) {
+    config.localModel = { ...config.localModel, prewarmTimeoutMs: 15_000 };
   }
   return { config, missing };
 }

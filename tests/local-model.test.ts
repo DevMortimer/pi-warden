@@ -689,6 +689,7 @@ test("trust boundary: project .pi/pi-warden.json cannot enable localModel.autoDo
     autoDownload: false,
     runtime: "auto",
     idleShutdownSec: 1800,
+    prewarmTimeoutMs: 15_000,
   });
 });
 
