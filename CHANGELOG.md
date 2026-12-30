@@ -8,6 +8,18 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.23.0
+
+### Added
+
+- **Configurable Warden-S1 prewarm timeout:** `localModel.prewarmTimeoutMs` sets how long pi-warden waits for a background prewarm of the local Warden-S1 daemon before it stops waiting (default 15000, minimum 1000, user file only). The timeout does not itself trigger `action.failOpen` and does not cancel the daemon's work; a foreground judged call does not wait for a pending background prewarm.
+- **Split trust for user-declared local MCP servers:** `taint.trustedMcpSourceServers` keeps a named server's own results from arming `untrusted` while credential scanning and Jev suspicious-output handling remain unchanged; `taint.trustedMcpSinkServers` excuses only `taint-injection-egress` for that server's mutations, with exact case-folded server matching and the lethal trifecta still enforced. Both default to `[]` and are user-file only.
+- **One declaration for stateful providers:** `providers.stateful` skips relevance compaction and epoch context masking for the named provider, preserving its own conversation state; `compaction.skipProviders` remains unchanged and no provider ships as a default.
+
+### Fixed
+
+- **Taint ruling turns require one outstanding operator input:** a confirm ticket injected by an extension can no longer release a taint hold. A bounded count of outstanding inputs is spent at both `before_agent_start` and the queued-prompt branch of `message_start`; a ruling turn needs exactly one input from the operator, and ambiguity denies the ruling rather than the run. An input warden swallows never counts, so it cannot spend the operator's next prompt.
+
 ## 2.22.0
 
 ### Added
