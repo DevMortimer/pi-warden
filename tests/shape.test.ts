@@ -305,6 +305,8 @@ test("schema 20 and missing localModel / context.mask / taint / Wave 4 fields fi
     jevDeclassify: false,
     warnUntrustedHttpWrite: false,
     allowHosts: [],
+    trustedMcpSourceServers: [],
+    trustedMcpSinkServers: [],
   });
   assert.equal(completed.config.rules.system0, true);
   assert.equal(completed.config.stuck.editRevert, true);
@@ -346,10 +348,35 @@ test("schema 20 and missing localModel / context.mask / taint / Wave 4 fields fi
     jevDeclassify: false,
     warnUntrustedHttpWrite: false,
     allowHosts: [],
+    trustedMcpSourceServers: [],
+    trustedMcpSinkServers: [],
   });
   assert.equal(guarded.config.rules.system0, true);
   assert.equal(guarded.config.stuck.editRevert, true);
   assert.equal(guarded.config.stuck.fileThrashThreshold, 6);
   assert.equal(guarded.config.stuck.longCycleThreshold, 4);
   assert.doesNotThrow(() => guarded.config.context.mask.enabled && guarded.config.context.mask.epochTurns > 0);
+});
+
+test("a stale config module declares no stateful provider and no trusted MCP server, and non-string entries are dropped", () => {
+  const stale = defaultConfig() as unknown as Record<string, unknown>;
+  delete stale.providers;
+  const taint = { ...(stale.taint as Record<string, unknown>) };
+  delete taint.trustedMcpSourceServers;
+  delete taint.trustedMcpSinkServers;
+  stale.taint = taint;
+  const result = completeConfig(stale as never);
+  assert.deepEqual(result.config.providers, { stateful: [] }, "a stale config module excuses no provider");
+  assert.deepEqual(result.config.taint.trustedMcpSourceServers, []);
+  assert.deepEqual(result.config.taint.trustedMcpSinkServers, []);
+  assert.ok(result.missing.includes("providers"), "the absent section is named");
+
+  const kept = completeConfig({
+    ...defaultConfig(),
+    providers: { stateful: ["mistral-bridge", 7] },
+    taint: { ...defaultConfig().taint, trustedMcpSourceServers: ["corpdb", 7], trustedMcpSinkServers: ["corpdb"] },
+  } as never);
+  assert.deepEqual(kept.config.providers.stateful, ["mistral-bridge"], "a non-string entry is dropped");
+  assert.deepEqual(kept.config.taint.trustedMcpSourceServers, ["corpdb"]);
+  assert.deepEqual(kept.config.taint.trustedMcpSinkServers, ["corpdb"]);
 });

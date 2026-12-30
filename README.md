@@ -254,7 +254,7 @@ More in [docs/commands.md](docs/commands.md).
 
 ## Configuration
 
-User settings live in `~/.pi/agent/pi-warden/config.json`, and trusted projects can add `.pi/pi-warden.json`. A project file can tighten checks or tune advisory warnings, but security-critical keys are read from your user file only: `mode`, `typesafeBackend`, `localModel`, `action.floor`, `action.ephemeralRoots`, deny/exempt/path/arming rules, `security.maskOutput`, `taint.enabled`, `taint.holdTrifecta`, `taint.holdSecretEgress`, `taint.holdInjectionEgress`, `taint.jevDeclassify`, and `taint.allowHosts`.
+User settings live in `~/.pi/agent/pi-warden/config.json`, and trusted projects can add `.pi/pi-warden.json`. A project file can tighten checks or tune advisory warnings, but security-critical keys are read from your user file only: `mode`, `typesafeBackend`, `localModel`, `action.floor`, `action.ephemeralRoots`, deny/exempt/path/arming rules, `security.maskOutput`, `taint.enabled`, `taint.holdTrifecta`, `taint.holdSecretEgress`, `taint.holdInjectionEgress`, `taint.jevDeclassify`, `taint.allowHosts`, `taint.trustedMcpSourceServers`, `taint.trustedMcpSinkServers`, and `providers.stateful`.
 
 ```json
 {

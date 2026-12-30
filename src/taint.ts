@@ -77,6 +77,8 @@ export interface TaintSourceInput {
   /** Prompt-injection/exfiltration verdict from evaluateOutput (Jev). */
   outputSuspicious?: boolean | undefined;
   allowHosts?: readonly string[] | undefined;
+  /** MCP servers whose own output the user declared trusted: they do not arm untrusted (taint.trustedMcpSourceServers). */
+  trustedMcpSourceServers?: readonly string[] | undefined;
 }
 
 export interface TaintSourceClassification {
@@ -509,6 +511,9 @@ function isMcpTool(tool: string): boolean {
   return tool === "mcp" || tool.startsWith("mcp__");
 }
 
+/** The name mcpServiceName falls back to when a call names no server; a trust list never matches it. */
+const GENERIC_MCP_SERVER = "mcp";
+
 function isExternalWebTool(tool: string): boolean {
   if (UNTRUSTED_TOOLS.has(tool)) return true;
   return tool.startsWith("browser_") || tool.startsWith("chrome_devtools") || tool.startsWith("agent_browser");
@@ -588,6 +593,19 @@ function mcpServiceName(tool: string, input: Record<string, unknown>): string {
   return "mcp";
 }
 
+/**
+ * True when the parsed MCP server name is declared trusted by direction. Exact match on the parsed name, case-folded
+ * as the config entry was. A call with no identifiable server parses to the generic `mcp` and is never trusted.
+ */
+function isTrustedMcpServer(server: string, trusted: readonly string[] | undefined): boolean {
+  const name = server.trim().toLowerCase();
+  if (!name || name === GENERIC_MCP_SERVER) return false;
+  for (const entry of trusted ?? []) {
+    if (entry === name) return true;
+  }
+  return false;
+}
+
 function mcpActionString(tool: string, input: Record<string, unknown>): string {
   const parts: string[] = [];
   if (tool.startsWith("mcp__")) parts.push(tool.slice("mcp__".length));
@@ -643,7 +661,7 @@ function inspectCommandSources(
 
 /** Classify whether a finished tool result admits untrusted data, sensitive/secret data, or suspected prompt injection. */
 export function classifyTaintSource(source: TaintSourceInput): TaintSourceClassification {
-  const { tool, input, cwd, failed = false, outputText, outputSecret, outputMasked = false, outputSuspicious, allowHosts = [] } = source;
+  const { tool, input, cwd, failed = false, outputText, outputSecret, outputMasked = false, outputSuspicious, allowHosts = [], trustedMcpSourceServers } = source;
   let untrusted = false;
   let untrustedLabel: string | undefined;
   let secret = false;
@@ -664,8 +682,11 @@ export function classifyTaintSource(source: TaintSourceInput): TaintSourceClassi
         untrustedLabel = host ? `${tool} (${redact(normalizeHost(host))})` : tool;
       }
     } else if (isMcpTool(tool)) {
-      untrusted = true;
-      untrustedLabel = redact(tool);
+      // A user-declared trusted local server's own output is not external input; credential scanning still runs below.
+      if (!isTrustedMcpServer(mcpServiceName(tool, input), trustedMcpSourceServers)) {
+        untrusted = true;
+        untrustedLabel = redact(tool);
+      }
     } else if (tool === "work") {
       for (const step of workStepsOf(input)) {
         if (step.op === "read" && isSensitivePath(step.path)) {
@@ -1138,8 +1159,11 @@ export class TaintMonitor {
     const hasSecret = this.secretCount > 0;
     const hasInjection = this.injectionCount > 0;
 
-    // Rule 1: suspected prompt injection blocks every egress/mutation sink until user confirms.
-    if (hasInjection && config.holdInjectionEgress && !exempt.has("taint-injection-egress")) {
+    // Rule 1: suspected prompt injection blocks every egress/mutation sink until user confirms. A server the user
+    // declared trusted for mutation (taint.trustedMcpSinkServers) is excused from this hold only; Rule 2 below still
+    // holds the lethal trifecta, so a trusted sink never launders untrusted + secret taint.
+    const trustedMcpSink = sink.kind === "mcp-write" && isTrustedMcpServer(mcpServiceName(tool, input), config.trustedMcpSinkServers);
+    if (hasInjection && config.holdInjectionEgress && !trustedMcpSink && !exempt.has("taint-injection-egress")) {
       if (this.tryConsumeRuling(sink, this.maxInjectionTurn, token, "taint-injection-egress")) {
         return { decision: "allow", hold: false, id: "taint-injection-egress", sink, sources: this.injectionSources.map(s => s.label), rulingApplied: true };
       }

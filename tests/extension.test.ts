@@ -8197,3 +8197,46 @@ test("multi-step work taint-lethal-trifecta Jev declassification evaluates every
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+// One user declaration: a provider that keeps its own conversation state gets no relevance compaction and no epoch
+// masking. `mistral-bridge` is a fixture name here only; nothing ships it as a default.
+const statefulProviders = (providers: readonly string[]) => JSON.stringify({ typesafe: true, compaction: { enabled: true }, providers: { stateful: [...providers] }, ...STACK_BAR });
+
+test("providers.stateful skips relevance compaction for the declared provider and leaves another provider alone", async () => {
+  nextAnswers = { u1: 0.9, u2: 0.2 };
+  await writeConfig(JSON.stringify({ typesafe: true, compaction: { enabled: true }, ...STACK_BAR }));
+  const untouched = await fire("session_before_compact", beforeCompact(), context({ model: { provider: "anthropic", id: "m" } })) as { compaction: { summary: string } };
+  assert.ok(untouched, "an undeclared provider still gets the relevance summary");
+  assert.match(untouched.compaction.summary, /^pi-warden relevance compaction/, "an undeclared provider still gets the relevance summary");
+
+  await writeConfig(statefulProviders(["mistral-bridge"]));
+  assert.equal(await fire("session_before_compact", beforeCompact(), context({ model: { provider: "mistral-bridge", id: "m" } })), undefined, "a stateful provider keeps its own summary");
+  const other = await fire("session_before_compact", beforeCompact(), context({ model: { provider: "anthropic", id: "m" } })) as { compaction: { summary: string } };
+  assert.match(other.compaction.summary, /^pi-warden relevance compaction/, "another provider is unchanged");
+  // The older list stays the compatibility path.
+  assert.equal(await fire("session_before_compact", beforeCompact(), context({ model: { provider: "claude-bridge", id: "m" } })), undefined);
+});
+
+test("providers.stateful leaves the context hook unmasked for the declared provider and unchanged for another", async () => {
+  const messages: Array<Record<string, unknown>> = [
+    { role: "user", content: "inspect" },
+    { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "shot.png" } }] },
+    { role: "toolResult", toolCallId: "c1", toolName: "read", isError: false, content: [{ type: "image", data: "I".repeat(5000), mimeType: "image/png" }] },
+  ];
+  for (let i = 2; i <= 8; i++) {
+    messages.push(
+      { role: "assistant", content: [{ type: "toolCall", id: `c${i}`, name: "bash", arguments: { command: `echo ${i}` } }] },
+      { role: "toolResult", toolCallId: `c${i}`, toolName: "bash", isError: false, content: [{ type: "text", text: `${i}` }] },
+    );
+  }
+  await writeConfig(JSON.stringify({
+    typesafe: false,
+    context: { enabled: true, mask: { enabled: true, epochTurns: 8, keepRecentTurns: 6, minSweepBytes: 1024 } },
+    providers: { stateful: ["mistral-bridge"] },
+    ...STACK_BAR,
+  }));
+  await sessionStart();
+  assert.equal(await fire("context", { messages }, context({ model: { provider: "mistral-bridge", id: "m" } })), undefined, "a stateful provider's history is returned unmasked");
+  const masked = await fire("context", { messages }, context({ model: { provider: "anthropic", id: "m" } })) as { messages?: Array<{ content?: Array<{ type: string; text?: string }> }> } | undefined;
+  assert.match(masked?.messages?.[2]?.content?.[0]?.text ?? "", /earlier tool image/, "another provider is masked as before");
+});
