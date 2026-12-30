@@ -1136,42 +1136,64 @@ test("buildTurnRequest turn_* questions route statelessly and inactive trackers 
   }
 });
 
-function abortAwareFetch(delayMs: number): FetchLike {
-  return async (_input, init) => {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(resolve, delayMs);
-      init?.signal?.addEventListener("abort", () => {
-        clearTimeout(timer);
-        reject(init.signal?.reason instanceof Error ? init.signal.reason : new Error("aborted"));
-      });
+test("schedulePrewarm gives up at prewarmTimeoutMs; a generous value lets a slow daemon finish", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = async () => { for (let i = 0; i < 3; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+  try {
+    let tightStarted!: () => void;
+    const tightStartedP = new Promise<void>(resolve => { tightStarted = resolve; });
+    let tightAborted = false;
+    const tight = new WardenS1SessionTracker({
+      sessionId: "sess-prewarm-tight",
+      resolveEndpoint: async () => TEST_ENDPOINT,
+      fetchImpl: (_input, init) => {
+        tightStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            tightAborted = true;
+            reject(init?.signal?.reason instanceof Error ? init.signal.reason : new Error("aborted"));
+          };
+          if (init?.signal?.aborted) { onAbort(); return; }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      },
+      prewarmTimeoutMs: 20,
     });
-    return jsonResponse({ s1: { cache_mode: "miss" } });
-  };
-}
+    tight.appendTurn({ turnIndex: 1, role: "user", text: "prewarm me" });
+    tight.schedulePrewarm();
+    await tightStartedP;
+    t.mock.timers.tick(19);
+    assert.equal(tightAborted, false, "prewarm waits until the configured timeout");
+    t.mock.timers.tick(1);
+    assert.equal(tightAborted, true, "prewarm aborts at prewarmTimeoutMs");
+    await flush();
+    assert.match(tight.lastPrewarmError ?? "", /timed out/i);
 
-test("schedulePrewarm gives up at prewarmTimeoutMs; a generous value lets a slow daemon finish", async () => {
-  const tight = new WardenS1SessionTracker({
-    sessionId: "sess-prewarm-tight",
-    resolveEndpoint: async () => TEST_ENDPOINT,
-    fetchImpl: abortAwareFetch(500),
-    prewarmTimeoutMs: 20,
-  });
-  tight.appendTurn({ turnIndex: 1, role: "user", text: "prewarm me" });
-  tight.schedulePrewarm();
-  await new Promise(resolve => setTimeout(resolve, 150));
-  assert.match(tight.lastPrewarmError ?? "", /timed out/i);
-
-  let looseCalls = 0;
-  const slow = abortAwareFetch(50);
-  const loose = new WardenS1SessionTracker({
-    sessionId: "sess-prewarm-loose",
-    resolveEndpoint: async () => TEST_ENDPOINT,
-    fetchImpl: async (input, init) => { looseCalls += 1; return slow(input, init); },
-    prewarmTimeoutMs: 2000,
-  });
-  loose.appendTurn({ turnIndex: 1, role: "user", text: "prewarm me" });
-  loose.schedulePrewarm();
-  await new Promise(resolve => setTimeout(resolve, 200));
-  assert.equal(looseCalls, 1, "the slow prewarm ran to completion");
-  assert.equal(loose.lastPrewarmError, undefined);
+    let looseCalls = 0;
+    let looseStarted!: () => void;
+    const looseStartedP = new Promise<void>(resolve => { looseStarted = resolve; });
+    let releaseLoose!: (response: Response) => void;
+    const loose = new WardenS1SessionTracker({
+      sessionId: "sess-prewarm-loose",
+      resolveEndpoint: async () => TEST_ENDPOINT,
+      fetchImpl: () => {
+        looseCalls += 1;
+        looseStarted();
+        return new Promise<Response>(resolve => { releaseLoose = resolve; });
+      },
+      prewarmTimeoutMs: 2000,
+    });
+    loose.appendTurn({ turnIndex: 1, role: "user", text: "prewarm me" });
+    loose.schedulePrewarm();
+    await looseStartedP;
+    t.mock.timers.tick(1999);
+    assert.equal(looseCalls, 1, "the slow prewarm is still in flight before its deadline");
+    assert.equal(loose.lastPrewarmError, undefined);
+    releaseLoose(jsonResponse({ s1: { cache_mode: "miss" } }));
+    await flush();
+    assert.equal(looseCalls, 1, "the slow prewarm ran to completion");
+    assert.equal(loose.lastPrewarmError, undefined);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
