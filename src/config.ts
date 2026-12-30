@@ -548,6 +548,15 @@ export interface TaintConfig {
   warnUntrustedHttpWrite: boolean;
   /** Trusted hostnames or `.domain` suffixes exempted from untrusted/exfil checks alongside loopback hosts (user file only). */
   allowHosts: string[];
+  /** MCP servers whose own results do not arm `untrusted`; a credential in their output still arms `secret` (user file only). */
+  trustedMcpSourceServers: string[];
+  /** MCP servers excused from the prompt-injection hold only; the lethal trifecta still holds them (user file only). */
+  trustedMcpSinkServers: string[];
+}
+
+export interface ProvidersConfig {
+  /** Providers whose model keeps its own conversation state: no relevance compaction and no epoch masking (user file only). */
+  stateful: string[];
 }
 
 
@@ -620,6 +629,8 @@ export interface WardenConfig {
   waste: WasteConfig;
   /** Relevance compaction in place of Pi's compaction summary. Off by default. */
   compaction: CompactionConfig;
+  /** Providers that keep their own conversation state, so context transforms must not run on them. */
+  providers: ProvidersConfig;
   /** APPA recoverable source-to-sink taint firewall. */
   taint: TaintConfig;
   /** Config values that were not applied as written, one message each; shown once per session and in `/warden status`. */
@@ -706,6 +717,8 @@ export function defaultConfig(): WardenConfig {
     waste: { enabled: true, tip: false, every: 20, sleep: true, paging: true, search: true, recheck: true },
     // pi-claude-bridge compacts its own models and cancels on failure; its summary must not be replaced.
     compaction: { enabled: false, keepThreshold: 0.5, maxSummaryTokens: 20000, timeoutMs: 20000, maxRequests: 12, skipProviders: ["claude-bridge"] },
+    // No provider is stateful until the user declares one: no built-in name is seeded here.
+    providers: { stateful: [] },
     taint: {
       enabled: true,
       holdTrifecta: true,
@@ -714,6 +727,8 @@ export function defaultConfig(): WardenConfig {
       jevDeclassify: true,
       warnUntrustedHttpWrite: true,
       allowHosts: [],
+      trustedMcpSourceServers: [],
+      trustedMcpSinkServers: [],
     },
     warnings: [],
   };
@@ -1260,6 +1275,16 @@ function applyTaint(base: TaintConfig, raw: unknown, source: "user" | "project",
     if (raw.allowHosts !== undefined) warnings.push("project file: taint.allowHosts is ignored; only the user file may allowlist taint egress hosts");
     return base.allowHosts;
   })();
+  const trustedMcpSourceServers = (() => {
+    if (!project) return parseAllowHosts(raw.trustedMcpSourceServers, base.trustedMcpSourceServers);
+    if (raw.trustedMcpSourceServers !== undefined) warnings.push("project file: taint.trustedMcpSourceServers is ignored; only the user file may trust an MCP server's own output");
+    return base.trustedMcpSourceServers;
+  })();
+  const trustedMcpSinkServers = (() => {
+    if (!project) return parseAllowHosts(raw.trustedMcpSinkServers, base.trustedMcpSinkServers);
+    if (raw.trustedMcpSinkServers !== undefined) warnings.push("project file: taint.trustedMcpSinkServers is ignored; only the user file may excuse a prompt-injection hold on an MCP server");
+    return base.trustedMcpSinkServers;
+  })();
   return {
     enabled: userBool("enabled", raw.enabled, base.enabled),
     holdTrifecta: userBool("holdTrifecta", raw.holdTrifecta, base.holdTrifecta),
@@ -1268,12 +1293,28 @@ function applyTaint(base: TaintConfig, raw: unknown, source: "user" | "project",
     jevDeclassify: userBool("jevDeclassify", raw.jevDeclassify, base.jevDeclassify),
     warnUntrustedHttpWrite: boolean(raw.warnUntrustedHttpWrite, base.warnUntrustedHttpWrite),
     allowHosts,
+    trustedMcpSourceServers,
+    trustedMcpSinkServers,
   };
 }
 
-function applyGuards(base: WardenConfig, raw: Json, timeoutMs: number, source: "user" | "project", warnings: string[]): Pick<WardenConfig, "action" | "stuck" | "done" | "cause" | "slop" | "security" | "rules" | "rulesAtTurnStart" | "context" | "runaway" | "notify" | "judge" | "subagent" | "waste" | "compaction" | "taint"> {
+/**
+ * One user declaration for providers that keep their own conversation state. User file only: the model reading the
+ * session cannot switch a context transform off, the same way it cannot switch masking off.
+ */
+function applyProviders(base: ProvidersConfig, raw: unknown, source: "user" | "project", warnings: string[]): ProvidersConfig {
+  if (!isObject(raw)) return base;
+  if (source === "project") {
+    if (raw.stateful !== undefined) warnings.push("project file: providers.stateful is ignored; only the user file declares a stateful provider");
+    return base;
+  }
+  return { stateful: [...new Set(globList(raw.stateful, base.stateful))] };
+}
+
+function applyGuards(base: WardenConfig, raw: Json, timeoutMs: number, source: "user" | "project", warnings: string[]): Pick<WardenConfig, "action" | "stuck" | "done" | "cause" | "slop" | "security" | "rules" | "rulesAtTurnStart" | "context" | "runaway" | "notify" | "judge" | "subagent" | "waste" | "compaction" | "providers" | "taint"> {
   return {
     compaction: applyCompaction(base.compaction, raw.compaction, source),
+    providers: applyProviders(base.providers, raw.providers, source, warnings),
     taint: applyTaint(base.taint, raw.taint, source, warnings),
     waste: applyWaste(base.waste, raw.waste),
     rules: applyRules(base.rules, raw.rules, source, warnings),
@@ -1738,6 +1779,8 @@ export const PROJECT_KEYS: Readonly<Record<string, ProjectKeyClass>> = {
   "compaction.maxRequests": { kind: "none", why: "the compaction budget" },
   "compaction.skipProviders": { kind: "none", why: "which providers keep their own summary" },
 
+  "providers.stateful": { kind: "none", why: "user file only: a project must not switch a context transform off for the model reading it" },
+
   "taint.enabled": { kind: "none", why: "user file only: a project must not disable taint enforcement" },
   "taint.holdTrifecta": { kind: "none", why: "user file only: a project must not disable lethal-trifecta holds" },
   "taint.holdSecretEgress": { kind: "none", why: "user file only: a project must not disable secret-egress holds" },
@@ -1745,6 +1788,8 @@ export const PROJECT_KEYS: Readonly<Record<string, ProjectKeyClass>> = {
   "taint.jevDeclassify": { kind: "none", why: "user file only: a project must not change Jev declassification policy" },
   "taint.warnUntrustedHttpWrite": { kind: "off", check: "taint untrusted HTTP write warning" },
   "taint.allowHosts": { kind: "none", why: "user file only: a project must not allowlist external exfiltration hosts" },
+  "taint.trustedMcpSourceServers": { kind: "none", why: "user file only: a project must not stop its own MCP server's output from arming untrusted" },
+  "taint.trustedMcpSinkServers": { kind: "none", why: "user file only: a project must not excuse a prompt-injection hold on its own MCP server" },
 
   "prefs.enabled": { kind: "none", why: "standing preferences are context, not a check" },
   "prefs.inject": { kind: "none", why: "standing preferences are context, not a check" },

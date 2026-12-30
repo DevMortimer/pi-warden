@@ -18,7 +18,9 @@ const off = { enabled: false };
 const coreTools = () => ["read", "bash", "edit", "write", "grep", "find", "ls"];
 const proseOff = () => ({ ...off, audience: "technical", threshold: 1, trend: 3, minChars: 1 });
 const maskOff = () => ({ ...off, epochTurns: 8, keepRecentTurns: 6, minSweepBytes: 32768, minObsChars: 2000, images: false, supersededReads: false, resolvedChecks: false });
-const taintOff = () => ({ ...off, holdTrifecta: false, holdSecretEgress: false, holdInjectionEgress: false, jevDeclassify: false, warnUntrustedHttpWrite: false, allowHosts: [] as string[] });
+const taintOff = () => ({ ...off, holdTrifecta: false, holdSecretEgress: false, holdInjectionEgress: false, jevDeclassify: false, warnUntrustedHttpWrite: false, allowHosts: [] as string[], trustedMcpSourceServers: [] as string[], trustedMcpSinkServers: [] as string[] });
+// No provider is stateful until the user declares one: a stale config module declares none, as before the section existed.
+const providersOff = () => ({ stateful: [] as string[] });
 const localModelOff = () => ({ autoDownload: false, runtime: "auto" as const, idleShutdownSec: 1800 });
 // A stale config module hands back either its own resolution or a raw value; both end up resolved here.
 const resolveSetting = (source: Partial<WardenConfig>) => source.backendRefusal !== undefined
@@ -76,6 +78,7 @@ export function completeConfig(loaded: Partial<WardenConfig> | undefined): Shape
     trial: section("trial", { silentHalf: false }),
     // A missing section keeps Pi's own compaction summary, as before the section existed.
     compaction: section("compaction", { ...off, keepThreshold: 1, maxSummaryTokens: 1000, timeoutMs: 1, maxRequests: 1, skipProviders: [] }),
+    providers: section("providers", providersOff()),
     // A missing section disables taint holds until Pi restarts on the matching config module.
     taint: section("taint", taintOff()),
     // An older config module collects no warnings.
@@ -182,6 +185,12 @@ export function completeConfig(loaded: Partial<WardenConfig> | undefined): Shape
   if (typeof config.taint.warnUntrustedHttpWrite !== "boolean") config.taint = { ...config.taint, warnUntrustedHttpWrite: false };
   if (!Array.isArray(config.taint.allowHosts)) config.taint = { ...config.taint, allowHosts: [] };
   else if (config.taint.allowHosts.some(host => typeof host !== "string")) config.taint = { ...config.taint, allowHosts: config.taint.allowHosts.filter((host): host is string => typeof host === "string") };
+  if (!Array.isArray(config.taint.trustedMcpSourceServers)) config.taint = { ...config.taint, trustedMcpSourceServers: [] };
+  else if (config.taint.trustedMcpSourceServers.some(server => typeof server !== "string")) config.taint = { ...config.taint, trustedMcpSourceServers: config.taint.trustedMcpSourceServers.filter((server): server is string => typeof server === "string") };
+  if (!Array.isArray(config.taint.trustedMcpSinkServers)) config.taint = { ...config.taint, trustedMcpSinkServers: [] };
+  else if (config.taint.trustedMcpSinkServers.some(server => typeof server !== "string")) config.taint = { ...config.taint, trustedMcpSinkServers: config.taint.trustedMcpSinkServers.filter((server): server is string => typeof server === "string") };
+  if (!Array.isArray(config.providers.stateful)) config.providers = providersOff();
+  else if (config.providers.stateful.some(name => typeof name !== "string")) config.providers = { stateful: config.providers.stateful.filter((name): name is string => typeof name === "string") };
   if (typeof config.localModel.autoDownload !== "boolean") config.localModel = { ...config.localModel, autoDownload: false };
   if (config.localModel.runtime !== "auto" && config.localModel.runtime !== "mlx" && config.localModel.runtime !== "onnx") config.localModel = { ...config.localModel, runtime: "auto" };
   if (config.localModel.cacheDir !== undefined && (typeof config.localModel.cacheDir !== "string" || config.localModel.cacheDir.trim().length === 0)) {

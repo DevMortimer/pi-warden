@@ -781,7 +781,7 @@ export function guardCurrentSections(result: ShapeResult): ShapeResult {
   // A stale shape module lacks the taint section: default it off until Pi restarts on matching modules.
   if (typeof config.taint !== "object" || config.taint === null || typeof config.taint.enabled !== "boolean") {
     if (!missing.includes("taint")) missing.push("taint");
-    config.taint = { enabled: false, holdTrifecta: false, holdSecretEgress: false, holdInjectionEgress: false, jevDeclassify: false, warnUntrustedHttpWrite: false, allowHosts: [] };
+    config.taint = { enabled: false, holdTrifecta: false, holdSecretEgress: false, holdInjectionEgress: false, jevDeclassify: false, warnUntrustedHttpWrite: false, allowHosts: [], trustedMcpSourceServers: [], trustedMcpSinkServers: [] };
   }
   if (typeof config.taint.holdTrifecta !== "boolean") config.taint = { ...config.taint, holdTrifecta: false };
   if (typeof config.taint.holdSecretEgress !== "boolean") config.taint = { ...config.taint, holdSecretEgress: false };
@@ -789,6 +789,10 @@ export function guardCurrentSections(result: ShapeResult): ShapeResult {
   if (typeof config.taint.jevDeclassify !== "boolean") config.taint = { ...config.taint, jevDeclassify: false };
   if (typeof config.taint.warnUntrustedHttpWrite !== "boolean") config.taint = { ...config.taint, warnUntrustedHttpWrite: false };
   if (!Array.isArray(config.taint.allowHosts)) config.taint = { ...config.taint, allowHosts: [] };
+  if (!Array.isArray(config.taint.trustedMcpSourceServers)) config.taint = { ...config.taint, trustedMcpSourceServers: [] };
+  if (!Array.isArray(config.taint.trustedMcpSinkServers)) config.taint = { ...config.taint, trustedMcpSinkServers: [] };
+  // A stale shape module lacks the stateful providers: no provider is excused from the context transforms.
+  if (typeof config.providers !== "object" || config.providers === null || !Array.isArray(config.providers.stateful)) config.providers = { stateful: [] };
   return { config, missing };
 }
 
@@ -3453,6 +3457,7 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
         outputMasked,
         outputSuspicious: output.suspicious,
         allowHosts: config.taint.allowHosts,
+        trustedMcpSourceServers: config.taint.trustedMcpSourceServers,
       });
       if (observation.injectionArmed) {
         record(ctx, config, "security", `taint · prompt injection armed (${event.toolName})`, [
@@ -3772,6 +3777,9 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   pi.on("context", async (event, ctx) => {
     const config = configFor(ctx);
     if (!config.enabled || !config.context.enabled || !config.context.mask.enabled) return undefined;
+    // A stateful provider keeps its own conversation state: masking its history would break the prefix it keeps.
+    const provider = ctx.model?.provider;
+    if (provider && config.providers.stateful.includes(provider)) return undefined;
     if (!Array.isArray(event.messages) || event.messages.length === 0) return undefined;
     const result = epochMasker.apply(event.messages, {
       config: config.context.mask,
@@ -3881,7 +3889,10 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       return undefined;
     };
     const provider = ctx.model?.provider;
-    if (provider && config.compaction.skipProviders.includes(provider)) return fallback("skipped", [`provider ${provider} is in compaction.skipProviders`]);
+    // A stateful provider's own summary is the one to keep; compaction.skipProviders stays the older list, unchanged.
+    if (provider && (config.compaction.skipProviders.includes(provider) || config.providers.stateful.includes(provider))) {
+      return fallback("skipped", [`provider ${provider} is declared stateful (compaction.skipProviders or providers.stateful)`]);
+    }
     const judge = judgeFor(config);
     if (!judge) return fallback("judgments off", ["no Jev judge (consent, key, budget, or cooldown); Pi's summary runs"]);
     const preparation = event.preparation;

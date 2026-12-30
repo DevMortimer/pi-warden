@@ -839,7 +839,7 @@ test("every key a project file can set is classified as loosening a check or not
   };
   walk(defaultConfig(), "");
   // The top-level keys applyProjectOverrides can replace, or set for a project.
-  const projectSections = new Set(["enabled", "action", "stuck", "done", "cause", "slop", "security", "rules", "rulesAtTurnStart", "context", "runaway", "notify", "judge", "subagent", "waste", "compaction", "taint", "prefs"]);
+  const projectSections = new Set(["enabled", "action", "stuck", "done", "cause", "slop", "security", "rules", "rulesAtTurnStart", "context", "runaway", "notify", "judge", "subagent", "waste", "compaction", "providers", "taint", "prefs"]);
   const unclassified = leaves.filter(path => projectSections.has(path.split(".")[0]!) && table![path] === undefined);
   assert.deepEqual(unclassified, []);
   const stale = Object.keys(table!).filter(path => !leaves.includes(path));
@@ -1002,16 +1002,29 @@ test("taint defaults, user overrides, project tamper resistance, and warnUntrust
     jevDeclassify: true,
     warnUntrustedHttpWrite: true,
     allowHosts: [],
+    trustedMcpSourceServers: [],
+    trustedMcpSinkServers: [],
   });
+  assert.deepEqual(defaults.providers, { stateful: [] }, "no shipped provider is declared stateful");
 
   const user = applyUserOverrides(defaults, {
     taint: {
       jevDeclassify: false,
       allowHosts: ["API.Trusted.Internal", ".corp.example", "api.trusted.internal", ""],
+      trustedMcpSourceServers: ["CorpDB", "corpdb", " ", "local-kb"],
+      trustedMcpSinkServers: ["CorpDB"],
     },
+    providers: { stateful: [" mistral-bridge ", "mistral-bridge", ""] },
   });
   assert.equal(user.taint.jevDeclassify, false);
   assert.deepEqual(user.taint.allowHosts, ["api.trusted.internal", ".corp.example"]);
+  assert.deepEqual(user.taint.trustedMcpSourceServers, ["corpdb", "local-kb"], "trimmed, folded, deduped");
+  assert.deepEqual(user.taint.trustedMcpSinkServers, ["corpdb"]);
+  assert.deepEqual(user.providers.stateful, ["mistral-bridge"]);
+  const malformed = applyUserOverrides(defaults, { taint: { trustedMcpSourceServers: "corpdb", trustedMcpSinkServers: [7] }, providers: { stateful: "mistral-bridge" } });
+  assert.deepEqual(malformed.taint.trustedMcpSourceServers, [], "a malformed list falls back to the default");
+  assert.deepEqual(malformed.taint.trustedMcpSinkServers, []);
+  assert.deepEqual(malformed.providers.stateful, []);
 
   const projectTamper = applyProjectOverrides(defaults, {
     taint: {
@@ -1021,8 +1034,11 @@ test("taint defaults, user overrides, project tamper resistance, and warnUntrust
       holdInjectionEgress: false,
       jevDeclassify: false,
       allowHosts: ["evil.example"],
+      trustedMcpSourceServers: ["corpdb"],
+      trustedMcpSinkServers: ["corpdb"],
       warnUntrustedHttpWrite: false,
     },
+    providers: { stateful: ["mistral-bridge"] },
   });
   assert.equal(projectTamper.taint.enabled, true, "project config cannot disable taint.enabled");
   assert.equal(projectTamper.taint.holdTrifecta, true, "project config cannot disable taint.holdTrifecta");
@@ -1030,11 +1046,25 @@ test("taint defaults, user overrides, project tamper resistance, and warnUntrust
   assert.equal(projectTamper.taint.holdInjectionEgress, true, "project config cannot disable taint.holdInjectionEgress");
   assert.equal(projectTamper.taint.jevDeclassify, true, "project config cannot modify taint.jevDeclassify");
   assert.deepEqual(projectTamper.taint.allowHosts, [], "project config cannot set taint.allowHosts");
+  assert.deepEqual(projectTamper.taint.trustedMcpSourceServers, [], "project config cannot trust an MCP source server");
+  assert.deepEqual(projectTamper.taint.trustedMcpSinkServers, [], "project config cannot trust an MCP sink server");
+  assert.deepEqual(projectTamper.providers.stateful, [], "project config cannot declare a stateful provider");
   assert.equal(projectTamper.taint.warnUntrustedHttpWrite, false, "project config may disable untrusted HTTP write warnings");
   assert.ok(projectTamper.warnings.some(w => w.includes("taint.enabled")));
   assert.ok(projectTamper.warnings.some(w => w.includes("taint.allowHosts")));
+  assert.ok(projectTamper.warnings.some(w => w.includes("taint.trustedMcpSourceServers")));
+  assert.ok(projectTamper.warnings.some(w => w.includes("taint.trustedMcpSinkServers")));
+  assert.ok(projectTamper.warnings.some(w => w.includes("providers.stateful")));
   assert.deepEqual(
     loosenedChecks(defaults, projectTamper).map(check => check.name),
     ["taint untrusted HTTP write warning"],
   );
+});
+
+test("no shipped default declares a stateful provider, and the older skipProviders list is unchanged", () => {
+  assert.deepEqual(defaultConfig().providers, { stateful: [] });
+  assert.equal(JSON.stringify(defaultConfig()).includes("mistral-bridge"), false, "a stateful provider is a user declaration, never a shipped default");
+  assert.deepEqual(defaultConfig().compaction.skipProviders, ["claude-bridge"], "the existing skipProviders default stays the compatibility path");
+  assert.deepEqual(defaultConfig().taint.trustedMcpSourceServers, []);
+  assert.deepEqual(defaultConfig().taint.trustedMcpSinkServers, []);
 });
