@@ -8,6 +8,25 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.21.14
+
+### Fixed
+
+- **ONNX lifecycle logging survives stdout EPIPE and rotates live:** an asynchronous `Error: write EPIPE` on a piped stdout now drops only the observability line; the request still answers, and cleanup and idle shutdown still run. The daemon passes `--log-file` and `--log-max-bytes`, and each lifecycle line reopens that path, rotating once before an append that would exceed the cap. Active plus `.1` stays within twice the cap for ordinary lines; an individually oversized line is written whole, and no bound is claimed for late native output on inherited descriptors.
+- **Observability documentation matches behavior:** lifecycle lines are POST-only, request lines carry the response `ws1` id, and shutdown lines carry reason and counters without a request id. The docs also distinguish synchronous write failures, scoped EPIPE handling, path-reopened lifecycle appends, and the old-inode limitation instead of claiming a whole-process bound.
+
+## 2.21.13
+
+### Fixed
+
+- **ONNX worker startup on compiled Pi hosts:** the Warden-S1 ONNX worker now runs on a real Node executable when Pi itself is a compiled binary, instead of passing the worker's flags to Pi's own command-line parser. `PI_WARDEN_NODE_BIN` is the explicit override, followed by Node's `process.execPath` and then Node on `PATH`; an unusable override or a host with no Node produces an actionable error.
+- **ONNX request lifecycle and shutdown observability:** the daemon log now carries bounded JSON lines for non-GET request start, finish, and client disconnect, plus shutdown reasons including idle timeout, admin shutdown, SIGTERM, and SIGINT. `/health` and `/stats` add queue state, wall-clock last activity, request counters, and the last shutdown reason. Logging is fail-open, session ids are hashed, routine GET probes stay silent, and cancellation, idle defaults, provider selection, and shared-daemon behavior are unchanged.
+- **Pre-request judge deadlines are reported as timeouts:** when the shared deadline has already passed before a conscience batch goes out, the result now records `skipReason: "error"` with `errorCategory: "timeout"` instead of looking like a judge that answered nothing. Both deadline tests use an injected clock rather than depending on the host scheduler.
+
+### Changed
+
+- **pi-typesafe 0.19.2:** upgraded from 0.19.1, with no unrelated lockfile changes.
+
 ## 2.21.12
 
 ### Fixed

@@ -1,7 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  accessSync,
   closeSync,
+  constants,
   existsSync,
   mkdirSync,
   openSync,
@@ -9,16 +11,15 @@ import {
   readFileSync,
   readSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
   unlinkSync,
-  writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileAtomicSync } from "./atomic.js";
+import { DAEMON_LOG_MAX_BYTES, daemonLogPath, rotateDaemonLogIfNeeded } from "./warden-s1-log.js";
 import { materializeMlxDaemonScript } from "./warden-s1-mlx-worker.js";
 import type {
   ChunkInput,
@@ -34,7 +35,8 @@ export const DEFAULT_LOCK_TIMEOUT_MS = 35_000;
 export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 export const ONNX_MIN_TIMEOUT_MS = 25_000;
 export const ONNX_DEFAULT_TIMEOUT_CUTOFF_MS = 5_000;
-export const DAEMON_LOG_MAX_BYTES = 2 * 1024 * 1024;
+// The log leaf owns these; re-exported here so existing callers keep their import site.
+export { DAEMON_LOG_MAX_BYTES, daemonLogPath, rotateDaemonLogIfNeeded };
 
 export type WardenS1Runtime = "mlx" | "onnx";
 
@@ -139,79 +141,12 @@ export function daemonPagesPath(stateDir: string): string {
   return join(stateDir, "pages");
 }
 
-export function daemonLogPath(stateDir: string): string {
-  return join(stateDir, "warden-s1-daemon.log");
-}
-
 function closeFdQuiet(fd: number): boolean {
   try {
     closeSync(fd);
     return true;
   } catch {
     return false;
-  }
-}
-
-function unlinkQuiet(path: string): boolean {
-  try {
-    unlinkSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Rotates `warden-s1-daemon.log` to `.1` when at or above `maxBytes`, keeping total on-disk log size <= 2 * maxBytes. */
-export function rotateDaemonLogIfNeeded(logPath: string, maxBytes = DAEMON_LOG_MAX_BYTES): boolean {
-  const limit = Math.max(1024, Math.floor(maxBytes));
-  let size: number;
-  try {
-    size = statSync(logPath).size;
-  } catch {
-    return false;
-  }
-  if (size < limit) return false;
-  const backupPath = `${logPath}.1`;
-  if (size > limit) {
-    // Keep only the newest `limit` bytes when rotating an oversized pre-existing log so `.log.1` stays bounded too.
-    const tmpPath = `${backupPath}.${process.pid}.tmp`;
-    const buf = Buffer.allocUnsafe(limit);
-    let bytesRead = 0;
-    let srcFd: number | undefined;
-    let dstFd: number | undefined;
-    try {
-      srcFd = openSync(logPath, "r");
-      let readPos = size - limit;
-      while (bytesRead < limit) {
-        const n = readSync(srcFd, buf, bytesRead, limit - bytesRead, readPos + bytesRead);
-        if (n <= 0) break;
-        bytesRead += n;
-      }
-      closeSync(srcFd);
-      srcFd = undefined;
-      dstFd = openSync(tmpPath, "w", 0o600);
-      let written = 0;
-      while (written < bytesRead) {
-        const n = writeSync(dstFd, buf, written, bytesRead - written);
-        if (n <= 0) break;
-        written += n;
-      }
-      closeSync(dstFd);
-      dstFd = undefined;
-      renameSync(tmpPath, backupPath);
-      unlinkSync(logPath);
-      return true;
-    } catch {
-      if (srcFd !== undefined) closeFdQuiet(srcFd);
-      if (dstFd !== undefined) closeFdQuiet(dstFd);
-      unlinkQuiet(tmpPath);
-    }
-  }
-  try {
-    renameSync(logPath, backupPath);
-    return true;
-  } catch {
-    return unlinkQuiet(logPath);
   }
 }
 
@@ -617,15 +552,63 @@ function releaseSpawnLock(lock: LockHandle): void {
   }
 }
 
-function resolveOnnxWorkerSpawnSpec(): { command: string; prefixArgs: string[] } {
+const NODE_BIN_ENV = "PI_WARDEN_NODE_BIN";
+
+function isNodeBinary(binPath: string): boolean {
+  const name = basename(binPath).toLowerCase();
+  return name === "node" || name === "nodejs" || name === "node.exe" || name === "nodejs.exe";
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findNodeOnPath(): string | undefined {
+  const names = process.platform === "win32" ? ["node.exe"] : ["node", "nodejs"];
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The runtime that executes the ONNX worker. `process.execPath` is the host executable, and a compiled Pi,
+ * Bun, or Deno host parses the worker's flags as its own CLI options and exits 1, so only a real Node runs it.
+ */
+function resolveWorkerNodeBin(execPath: string, workerPath: string): string {
+  const override = process.env[NODE_BIN_ENV]?.trim();
+  if (override) {
+    if (isExecutableFile(override)) return override;
+    throw new Error(`${NODE_BIN_ENV} does not name an executable file: ${override} (worker: ${workerPath})`);
+  }
+  if (isNodeBinary(execPath)) return execPath;
+  const found = findNodeOnPath();
+  if (found) return found;
+  throw new Error(
+    `Warden-S1 ONNX worker needs a Node.js executable, but the host runs ${execPath} and none is on PATH. `
+      + `Set ${NODE_BIN_ENV} to a Node.js executable that runs ${workerPath}.`,
+  );
+}
+
+function resolveOnnxWorkerEntrypoint(): { entryPath: string; prefixArgs: string[] } {
   const here = dirname(fileURLToPath(import.meta.url));
   const siblingJs = join(here, "warden-s1-onnx-worker.js");
   if (existsSync(siblingJs)) {
-    return { command: process.execPath, prefixArgs: [siblingJs] };
+    return { entryPath: siblingJs, prefixArgs: [siblingJs] };
   }
   const distJs = resolve(here, "../dist/warden-s1-onnx-worker.js");
   if (existsSync(distJs)) {
-    return { command: process.execPath, prefixArgs: [distJs] };
+    return { entryPath: distJs, prefixArgs: [distJs] };
   }
   const siblingTs = join(here, "warden-s1-onnx-worker.ts");
   if (existsSync(siblingTs)) {
@@ -635,9 +618,14 @@ function resolveOnnxWorkerSpawnSpec(): { command: string; prefixArgs: string[] }
     } catch {
       // Fall back to bare specifier when tsx is resolved from cwd.
     }
-    return { command: process.execPath, prefixArgs: ["--import", tsxSpec, siblingTs] };
+    return { entryPath: siblingTs, prefixArgs: ["--import", tsxSpec, siblingTs] };
   }
   throw new Error(`Warden-S1 ONNX worker entrypoint not found near ${here}`);
+}
+
+function resolveOnnxWorkerSpawnSpec(): { command: string; prefixArgs: string[] } {
+  const entry = resolveOnnxWorkerEntrypoint();
+  return { command: resolveWorkerNodeBin(process.execPath, entry.entryPath), prefixArgs: entry.prefixArgs };
 }
 
 function readLogTail(logPath: string, maxChars = 1500): string {
@@ -761,6 +749,10 @@ export async function ensureWardenS1Daemon(options: EnsureDaemonOptions): Promis
         stateFile,
         "--page-dir",
         pageDir,
+        "--log-file",
+        logPath,
+        "--log-max-bytes",
+        String(logMaxBytes),
         "--idle-shutdown-sec",
         String(idleShutdownSec),
         "--token",
