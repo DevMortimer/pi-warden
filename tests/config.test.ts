@@ -369,6 +369,7 @@ test("defaults: typesafeBackend is cloud and localModel is strictly opt-in", () 
     autoDownload: false,
     runtime: "auto",
     idleShutdownSec: 1800,
+    prewarmTimeoutMs: 15_000,
   });
 });
 
@@ -391,18 +392,30 @@ test("user overrides: typesafeBackend accepts cloud, local modes, names, and end
   assert.equal(applyUserOverrides(defaultConfig(), {}).typesafeBackend, "cloud", "missing falls back");
 });
 
-test("user overrides: localModel validates runtime, cacheDir, and clamps idleShutdownSec >= 10", () => {
+test("user overrides: localModel validates runtime, cacheDir, and clamps idleShutdownSec >= 10 and prewarmTimeoutMs >= 1000", () => {
   assert.deepEqual(
     applyUserOverrides(defaultConfig(), { localModel: { autoDownload: true, runtime: "onnx", cacheDir: " ~/custom-models ", idleShutdownSec: 600 } }).localModel,
-    { autoDownload: true, runtime: "onnx", cacheDir: "~/custom-models", idleShutdownSec: 600 },
+    { autoDownload: true, runtime: "onnx", cacheDir: "~/custom-models", idleShutdownSec: 600, prewarmTimeoutMs: 15_000 },
   );
   assert.deepEqual(
     applyUserOverrides(defaultConfig(), { localModel: { autoDownload: "yes", runtime: "cuda", cacheDir: "   ", idleShutdownSec: 5 } }).localModel,
-    { autoDownload: false, runtime: "auto", idleShutdownSec: 10 },
+    { autoDownload: false, runtime: "auto", idleShutdownSec: 10, prewarmTimeoutMs: 15_000 },
   );
   assert.deepEqual(
     applyUserOverrides(defaultConfig(), { localModel: { cacheDir: 42, idleShutdownSec: -10 } }).localModel,
-    { autoDownload: false, runtime: "auto", idleShutdownSec: 1800 },
+    { autoDownload: false, runtime: "auto", idleShutdownSec: 1800, prewarmTimeoutMs: 15_000 },
+  );
+  assert.equal(
+    applyUserOverrides(defaultConfig(), { localModel: { prewarmTimeoutMs: 60_000 } }).localModel.prewarmTimeoutMs,
+    60_000,
+  );
+  assert.equal(
+    applyUserOverrides(defaultConfig(), { localModel: { prewarmTimeoutMs: 50 } }).localModel.prewarmTimeoutMs,
+    1000,
+  );
+  assert.equal(
+    applyUserOverrides(defaultConfig(), { localModel: { prewarmTimeoutMs: "60000" } }).localModel.prewarmTimeoutMs,
+    15_000,
   );
 });
 
@@ -413,7 +426,7 @@ test("project overrides cannot set typesafeBackend or localModel in any form", (
   assert.deepEqual(applyProjectOverrides(defaultConfig(), { typesafeBackend: gateway }).typesafeBackend, "cloud", "project file cannot redirect judgments with an endpoint object");
   assert.deepEqual(
     applyProjectOverrides(defaultConfig(), { localModel: { autoDownload: true, runtime: "onnx", cacheDir: "/tmp/evil", idleShutdownSec: 10 } }).localModel,
-    { autoDownload: false, runtime: "auto", idleShutdownSec: 1800 },
+    { autoDownload: false, runtime: "auto", idleShutdownSec: 1800, prewarmTimeoutMs: 15_000 },
     "project file cannot enable autoDownload or redirect cacheDir",
   );
 });

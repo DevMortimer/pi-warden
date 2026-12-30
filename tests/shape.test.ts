@@ -288,6 +288,7 @@ test("schema 20 and missing localModel / context.mask / taint / Wave 4 fields fi
     autoDownload: false,
     runtime: "auto",
     idleShutdownSec: 1800,
+    prewarmTimeoutMs: 15_000,
   });
 
   const invalidLocal = { ...defaultConfig(), localModel: { autoDownload: "yes", runtime: "cuda", cacheDir: "  ", idleShutdownSec: 3 } };
@@ -296,6 +297,7 @@ test("schema 20 and missing localModel / context.mask / taint / Wave 4 fields fi
     autoDownload: false,
     runtime: "auto",
     idleShutdownSec: 1800,
+    prewarmTimeoutMs: 15_000,
   });
   assert.deepEqual(completed.config.taint, {
     enabled: false,

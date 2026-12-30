@@ -1135,3 +1135,43 @@ test("buildTurnRequest turn_* questions route statelessly and inactive trackers 
     assert.equal(inactiveTracker.prefixText.slice(chunk.charStart, chunk.charEnd), chunk.rendered);
   }
 });
+
+function abortAwareFetch(delayMs: number): FetchLike {
+  return async (_input, init) => {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, delayMs);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(init.signal?.reason instanceof Error ? init.signal.reason : new Error("aborted"));
+      });
+    });
+    return jsonResponse({ s1: { cache_mode: "miss" } });
+  };
+}
+
+test("schedulePrewarm gives up at prewarmTimeoutMs; a generous value lets a slow daemon finish", async () => {
+  const tight = new WardenS1SessionTracker({
+    sessionId: "sess-prewarm-tight",
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: abortAwareFetch(500),
+    prewarmTimeoutMs: 20,
+  });
+  tight.appendTurn({ turnIndex: 1, role: "user", text: "prewarm me" });
+  tight.schedulePrewarm();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.match(tight.lastPrewarmError ?? "", /timed out/i);
+
+  let looseCalls = 0;
+  const slow = abortAwareFetch(50);
+  const loose = new WardenS1SessionTracker({
+    sessionId: "sess-prewarm-loose",
+    resolveEndpoint: async () => TEST_ENDPOINT,
+    fetchImpl: async (input, init) => { looseCalls += 1; return slow(input, init); },
+    prewarmTimeoutMs: 2000,
+  });
+  loose.appendTurn({ turnIndex: 1, role: "user", text: "prewarm me" });
+  loose.schedulePrewarm();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(looseCalls, 1, "the slow prewarm ran to completion");
+  assert.equal(loose.lastPrewarmError, undefined);
+});
