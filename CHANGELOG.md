@@ -8,6 +8,13 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.22.0
+
+### Added
+
+- **Split trust for user-declared local MCP servers:** `taint.trustedMcpSourceServers` keeps a named server's own results from arming `untrusted` while credential scanning and Jev suspicious-output handling remain unchanged; `taint.trustedMcpSinkServers` excuses only `taint-injection-egress` for that server's mutations, with exact case-folded server matching and the lethal trifecta still enforced. Both default to `[]` and are user-file only.
+- **One declaration for stateful providers:** `providers.stateful` skips relevance compaction and epoch context masking for the named provider, preserving its own conversation state; `compaction.skipProviders` remains unchanged and no provider ships as a default.
+
 ## 2.21.14
 
 ### Fixed
