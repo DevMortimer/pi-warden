@@ -1796,8 +1796,26 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
   let loadedSkillNames = new Set<string>();
   let queuedRevision = 0;
   let beforeAgentStartFired = false;
-  /** True when the last input Pi admitted came from the operator, not from an extension (`sendUserMessage`). */
-  let lastInputWasOperator = false;
+  /**
+   * How many `input` events this session admitted and has not yet spent on a prompt, and who sent the most recent one.
+   * Pi emits `input` before the awaited auth, compaction, and skill/template expansion that lead to `before_agent_start`,
+   * so two inputs can be in flight when a run starts; one sticky flag would let the second input relabel the first
+   * prompt's source. The count attributes the prompt instead: exactly one outstanding input, from the operator, is the
+   * only shape that authorizes a ruling turn, and ambiguity denies the ruling rather than guessing a source. The count is
+   * capped so it cannot grow without limit; a saturated count never reads as one, so the cap fails closed.
+   */
+  const MAX_PENDING_INPUTS = 8;
+  let pendingInputs = 0;
+  let pendingInputOperator = false;
+  /** Spend the outstanding inputs: only a single input from the operator authorizes a ruling turn. Both admission sites
+   * spend through this one rule, and spending happens even on a denial, so a re-emitted run cannot grant twice and the
+   * next prompt starts from a clean count. An input warden itself swallows never counts (it never becomes a prompt). */
+  const takeOperatorInput = (): boolean => {
+    const operator = pendingInputs === 1 && pendingInputOperator;
+    pendingInputs = 0;
+    pendingInputOperator = false;
+    return operator;
+  };
   let needsReassessment = false;
   // Index state: loaded once per session, reported once when stale.
   let globalIndexFile: IndexFile | undefined;
@@ -1989,7 +2007,8 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     holds.reset();
     taintMonitor.reset();
     regretCandidates = [];
-    lastInputWasOperator = false;
+    pendingInputs = 0;
+    pendingInputOperator = false;
     const sessionId = typeof ctx.sessionManager.getSessionId === "function" ? ctx.sessionManager.getSessionId() : String(process.pid);
     activeSessionId = sessionId;
     // Each Pi session is its own slot in the shared daemon; prewarming stays off until the session actually invokes local judgments.
@@ -2281,8 +2300,14 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     causeNudged = false;
     if (typeof (event as { prompt?: unknown }).prompt === "string") autonomousGatedThisPrompt = false;
     const rawUserPrompt = (event as { prompt?: unknown }).prompt;
-    // Only genuine operator prompts advance the APPA ruling turn; command-injected runs never authorize tainted sinks.
-    const operatorPrompt = typeof rawUserPrompt === "string" && rawUserPrompt.trim() !== "" && !(injectedRun && rawUserPrompt === injectedRun.prompt);
+    // Only genuine operator prompts advance the APPA ruling turn; a prompt an extension injected (or a command's own
+    // run) never authorizes a tainted sink, whether it queues at message_start, starts its own run, or reaches this run
+    // after Pi expanded it. The run spends the outstanding inputs either way, so a second emission for the same input
+    // finds nothing left to grant.
+    const operatorInput = takeOperatorInput();
+    const operatorPrompt = operatorInput
+      && typeof rawUserPrompt === "string" && rawUserPrompt.trim() !== ""
+      && !(injectedRun && rawUserPrompt === injectedRun.prompt);
     if (config.enabled && typeof rawUserPrompt === "string" && rawUserPrompt.trim() && isLocalBackendMode(config.typesafeBackend)) {
       if (!s1Tracker.chunks[0]?.pinned) {
         const rules = config.rules.enabled ? resolveRulesFile(ctx.cwd, config.rules) : null;
@@ -2524,10 +2549,9 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
       const prompt = typeof content === "string" ? content : content.filter((part): part is { type: "text"; text: string } => part.type === "text").map(part => part.text).join("\n");
       // An operator's steer or follow-up is admitted here while the previous run finishes, so it advances the same
       // per-prompt state before_agent_start would; otherwise the reply answering a held call never grants its single-use
-      // ruling and the restatement window keeps the run it replied to. The input handler records who sent the last input,
-      // so an extension-injected prompt never authorizes a tainted sink.
-      if (!beforeAgentStartFired && lastInputWasOperator) advancePromptTurn(prompt, config, true);
-      lastInputWasOperator = false;
+      // ruling and the restatement window keeps the run it replied to. It spends the same input rule before_agent_start
+      // does, so an extension's steer can never ride on the operator's input.
+      if (!beforeAgentStartFired && takeOperatorInput()) advancePromptTurn(prompt, config, true);
       if (config.enabled && config.conscience.enabled && !beforeAgentStartFired) {
         // This is a queued prompt admitted at message_start without before_agent_start.
         // Assess against the last valid skill snapshot plus current tools.
@@ -3960,9 +3984,11 @@ export default function wardenExtension(host: ExtensionAPI, adapter: WardenHost)
     }
     // Operator input invalidates in-flight conscience assessments and starts a fresh autonomous gate budget.
     if (operatorInput) autonomousGatedThisPrompt = false;
-    // Remember who sent the last input: an operator's queued prompt advances the per-prompt state at message_start,
-    // while an extension's injected prompt must not. A swallowed input never reaches a message, so it does not count.
-    lastInputWasOperator = operatorInput;
+    // Count the input and remember who sent it: an operator's queued prompt advances the per-prompt state at
+    // message_start, while an extension's injected prompt must not. The count is taken after the busy-guards above, so an
+    // input warden swallows (it never reaches a message) does not linger as an unattributed prompt.
+    pendingInputs = Math.min(pendingInputs + 1, MAX_PENDING_INPUTS);
+    pendingInputOperator = operatorInput;
     conscienceGeneration++;
     settleSteers(configFor(ctx), steerWatch.user());
   });
