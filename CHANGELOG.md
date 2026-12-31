@@ -8,6 +8,15 @@ How to keep this current: add the entry in the same pull request as the change, 
 
 <!-- Empty. Next release starts here. -->
 
+## 2.23.1
+
+### Fixed
+
+- **Taint hold tickets are random per-session tokens:** a held call's `confirm <token>` ticket now comes from `crypto.randomBytes` per pending hold instead of a hash of the call's kind, target and input, so an injected model cannot compute its own confirm reply from public inputs. Re-checking the same held call reprints its ticket, tickets still expire, and one ticket releases only the exact call once.
+- **Context filter reports deadline aborts as timeouts:** the wall-clock timeout check now allows 5 ms of Node timer jitter, so a real deadline abort is reported as `timeout` rather than `error`.
+- **Docs:** CONTRIBUTING.md names the harness walls, including the recursive-grep guard with the two accepted command forms.
+- **Tests:** stabilized three load-sensitive checks (stalled git fixture pid write, prewarm timeout lower bound, and filter deadline timing).
+
 ## 2.23.0
 
 ### Added
