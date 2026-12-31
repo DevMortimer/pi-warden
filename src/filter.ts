@@ -172,7 +172,8 @@ export async function filterOutput(text: string, input: FilterInput, options: Fi
   const base = { chunks: chunks.length, requests: batches.length, elapsedMs };
   const failed = results.find(result => !result.ok);
   // A deadline abort reaches `ask` in whatever shape the transport gives it, so the clock decides what a timeout is.
-  const timedOut = (code: string | undefined) => code === "timeout" || (elapsedMs >= options.config.timeoutMs && !options.signal?.aborted);
+  // A Node timer can fire a millisecond before the wall clock reaches its delay, so allow that jitter.
+  const timedOut = (code: string | undefined) => code === "timeout" || (elapsedMs >= options.config.timeoutMs - 5 && !options.signal?.aborted);
   if (failed && !failed.ok) return { ok: false, reason: failed.errorCode === "budget" ? "budget" : timedOut(failed.errorCode) ? "timeout" : "error", ...base };
   const scores: number[] = new Array<number>(chunks.length).fill(0);
   let model: string | undefined;
