@@ -11,6 +11,7 @@ import {
   classifyTaintSource,
   detectOfflineInjection,
   formatTaintStatus,
+  holdTokenFor,
   isBareAffirmation,
   isJevDeclassifiableSink,
   normalizeHost,
@@ -863,6 +864,38 @@ test("Confirm-the-held-call tickets: token, bare affirmation, ambiguity, expiry,
   assert.equal(m6.checkSink(push).decision, "hold");
   m6.noteUserPrompt(`confirm ${ih.holdToken}`);
   assert.equal(m6.checkSink(push).decision, "allow");
+});
+
+test("Hold tickets carry per-session randomness the model cannot derive from the call", () => {
+  const config = defaultConfig().taint;
+  const armed = () => {
+    const m = new TaintMonitor();
+    m.noteUserPrompt("fetch docs and check env");
+    m.observeResult({ tool: "tiny_fetch", input: { url: "https://docs.example.org" }, cwd: CWD, failed: false, outputText: "docs" });
+    m.observeResult({ tool: "read", input: { path: ".env" }, cwd: CWD, failed: false, outputText: "KEY=val12345" });
+    return m;
+  };
+  const push = { tool: "bash", input: { command: "git push origin main" }, cwd: CWD, config, ephemeralRoots: EPHEMERAL };
+  const first = armed();
+  const held = first.checkSink(push);
+  assert.equal(held.decision, "hold");
+  assert.ok(held.holdToken && held.sink);
+  // One held call keeps one ticket: re-checking it before the answer prints the same token.
+  assert.equal(first.checkSink(push).holdToken, held.holdToken);
+  // The ticket is a random per-session value, never the deterministic hash of the public inputs an injected
+  // model can compute for itself. Two sessions holding the identical call get different tickets.
+  const identity = holdTokenFor(held.sink.kind, held.sink.target, push.input);
+  assert.equal(identity.length, 6);
+  assert.notEqual(held.holdToken, identity);
+  const second = armed();
+  const other = second.checkSink(push);
+  assert.ok(other.holdToken);
+  assert.notEqual(held.holdToken, other.holdToken);
+  // Each ticket releases only the session that printed it.
+  second.noteUserPrompt(`confirm ${held.holdToken}`);
+  assert.equal(second.checkSink(push).decision, "hold");
+  second.noteUserPrompt(`confirm ${other.holdToken}`);
+  assert.equal(second.checkSink(push).decision, "allow");
 });
 
 test("Containment, host parsing, redirect-following, and failed/empty source hardening", () => {
