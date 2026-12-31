@@ -70,6 +70,10 @@ Keep the existing manual npm publication process:
 3. After approval and passing CI, squash-merge the PR on GitHub. If `main` gained
    a version bump during development, update the branch and give this change its
    own version before merging.
+
+   For markdown/docs-only PRs, do not wait for CI; merge them as soon as the
+   required checks report, because branch protection still requires them, and
+   never bypass a failing check.
 4. Pull the merged `main`, run `npm ci` and `npm run check`, and run `npm publish`
    manually with maintainer credentials.
 5. Create and push the matching tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
