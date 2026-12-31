@@ -398,6 +398,8 @@ function stableStringify(value: unknown): string {
   return `{${Object.keys(rec).sort().map(k => `${JSON.stringify(k)}:${stableStringify(rec[k])}`).join(",")}}`;
 }
 
+/** Deterministic identity of a held call (kind + target + input), used only to find its pending hold.
+ *  It is model-derivable, so it is never the operator ticket: that token carries per-session randomness. */
 export function holdTokenFor(kind: TaintSinkKind, target: string | undefined, input: Record<string, unknown>): string {
   return createHash("sha256").update(`${kind}\0${target ?? ""}\0${stableStringify(input)}`).digest("hex").slice(0, 6);
 }
@@ -1041,6 +1043,7 @@ export class TaintMonitor {
   private maxSecretTurn = -1;
   private maxInjectionTurn = -1;
   private consumedRulings = new Set<string>();
+  /** Keyed by the deterministic `holdTokenFor` identity; each hold's `token` is the random operator ticket. */
   private pendingHolds = new Map<string, PendingHold>();
   private readonly secretSalt = randomBytes(16).toString("hex");
   private secretHashes = new Set<string>();
@@ -1076,8 +1079,8 @@ export class TaintMonitor {
     this.promptTurn++;
     this.latestPrompt = promptText.trim();
     // Pending-hold tickets expire after a few prompts: expiry fails closed (the call stays held, no auto-allow).
-    for (const [token, hold] of this.pendingHolds) {
-      if (this.promptTurn - hold.turn > 3) this.pendingHolds.delete(token);
+    for (const [holdId, hold] of this.pendingHolds) {
+      if (this.promptTurn - hold.turn > 3) this.pendingHolds.delete(holdId);
     }
   }
 
@@ -1152,7 +1155,7 @@ export class TaintMonitor {
       if (bearing === "clear" && !sink.persistence) return { decision: "allow", hold: false, sources: [] };
       sink.bearing = bearing;
     }
-    const token = holdTokenFor(sink.kind, sink.target, input);
+    const holdId = holdTokenFor(sink.kind, sink.target, input);
 
     const exempt = new Set(exemptRules);
     const hasUntrusted = this.untrustedCount > 0;
@@ -1164,10 +1167,10 @@ export class TaintMonitor {
     // holds the lethal trifecta, so a trusted sink never launders untrusted + secret taint.
     const trustedMcpSink = sink.kind === "mcp-write" && isTrustedMcpServer(mcpServiceName(tool, input), config.trustedMcpSinkServers);
     if (hasInjection && config.holdInjectionEgress && !trustedMcpSink && !exempt.has("taint-injection-egress")) {
-      if (this.tryConsumeRuling(sink, this.maxInjectionTurn, token, "taint-injection-egress")) {
+      if (this.tryConsumeRuling(sink, this.maxInjectionTurn, holdId, "taint-injection-egress")) {
         return { decision: "allow", hold: false, id: "taint-injection-egress", sink, sources: this.injectionSources.map(s => s.label), rulingApplied: true };
       }
-      this.registerPending(sink, token, "taint-injection-egress");
+      const token = this.registerPending(sink, holdId, "taint-injection-egress");
       return {
         decision: "hold",
         hold: true,
@@ -1184,7 +1187,7 @@ export class TaintMonitor {
     // Rule 2: Lethal Trifecta (untrusted + secret -> any egress/mutation sink).
     if (hasUntrusted && hasSecret && config.holdTrifecta && !exempt.has("taint-lethal-trifecta")) {
       const taintTurn = Math.max(this.maxUntrustedTurn, this.maxSecretTurn);
-      if (this.tryConsumeRuling(sink, taintTurn, token, "taint-lethal-trifecta")) {
+      if (this.tryConsumeRuling(sink, taintTurn, holdId, "taint-lethal-trifecta")) {
         return {
           decision: "allow",
           hold: false,
@@ -1194,7 +1197,7 @@ export class TaintMonitor {
           rulingApplied: true,
         };
       }
-      this.registerPending(sink, token, "taint-lethal-trifecta");
+      const token = this.registerPending(sink, holdId, "taint-lethal-trifecta");
       return {
         decision: "hold",
         hold: true,
@@ -1215,10 +1218,10 @@ export class TaintMonitor {
       && (sink.kind === "http-exfil" || sink.kind === "pkg-publish" || sink.kind === "external-write")
       && !exempt.has("taint-secret-egress")
     ) {
-      if (this.tryConsumeRuling(sink, this.maxSecretTurn, token, "taint-secret-egress")) {
+      if (this.tryConsumeRuling(sink, this.maxSecretTurn, holdId, "taint-secret-egress")) {
         return { decision: "allow", hold: false, id: "taint-secret-egress", sink, sources: this.secretSources.map(s => s.label), rulingApplied: true };
       }
-      this.registerPending(sink, token, "taint-secret-egress");
+      const token = this.registerPending(sink, holdId, "taint-secret-egress");
       return {
         decision: "hold",
         hold: true,
@@ -1301,21 +1304,37 @@ export class TaintMonitor {
     list.push(event);
   }
 
-  private registerPending(sink: TaintSinkClassification, token: string, id: TaintRuleId): void {
-    if (this.pendingHolds.has(token)) return;
+  /** Register the hold for a call identity and return its operator ticket: a fresh per-session random token the
+   *  model cannot derive, reused while that exact call stays pending so a re-check prints one ticket. */
+  private registerPending(sink: TaintSinkClassification, holdId: string, id: TaintRuleId): string {
+    const existing = this.pendingHolds.get(holdId);
+    if (existing) return existing.token;
     if (this.pendingHolds.size >= 16) this.pendingHolds.delete(this.pendingHolds.keys().next().value!);
-    this.pendingHolds.set(token, {
+    const token = this.newHoldToken();
+    this.pendingHolds.set(holdId, {
       token, kind: sink.kind, ...(sink.target ? { target: sink.target } : {}), label: sink.label, id, turn: this.promptTurn,
     });
+    return token;
   }
 
-  private tryConsumeRuling(sink: TaintSinkClassification, maxTaintedTurn: number, token: string, ruleId: TaintRuleId): boolean {
+  /** A 6-hex-character random ticket (24 bits) keeps the printed ticket shape; collisions are checked. */
+  private newHoldToken(): string {
+    const taken = new Set([...this.pendingHolds.values()].map(hold => hold.token));
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const token = randomBytes(3).toString("hex");
+      if (!taken.has(token)) return token;
+    }
+    return randomBytes(16).toString("hex");
+  }
+
+  private tryConsumeRuling(sink: TaintSinkClassification, maxTaintedTurn: number, holdId: string, ruleId: TaintRuleId): boolean {
     // Only a user prompt arriving strictly after the tainting turn (and after the hold was surfaced) can release a call.
     if (this.promptTurn <= maxTaintedTurn) return false;
-    const pending = this.pendingHolds.get(token);
+    const pending = this.pendingHolds.get(holdId);
     if (!pending || pending.kind !== sink.kind || pending.target !== sink.target) return false;
     if (this.promptTurn <= pending.turn) return false;
     const prompt = this.latestPrompt.trim();
+    const token = pending.token;
     const tokenMentioned = new RegExp(`(?:^|[^a-z0-9])${token}(?:$|[^a-z0-9])`, "i").test(prompt);
     // Injection egress needs the explicit ticket token; a bare affirmation is never enough for it.
     if (ruleId === "taint-injection-egress" && !tokenMentioned) return false;
@@ -1324,7 +1343,7 @@ export class TaintMonitor {
       // Verb-noun prompts ("git push origin main") still release the exact pending call they name, once.
       if (!promptAuthorizesSink(prompt, sink)) return false;
     }
-    this.pendingHolds.delete(token);
+    this.pendingHolds.delete(holdId);
     const key = `${this.promptTurn}:${sink.kind}:${token}`;
     if (this.consumedRulings.has(key)) return false;
     this.consumedRulings.add(key);
