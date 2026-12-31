@@ -738,7 +738,8 @@ test("a stalled direct git ignore child is killed and reaped before the hook ret
     const bin = join(fx.root, "bin");
     const pid = join(fx.root, "git.pid");
     await mkdir(bin);
-    await writeFile(join(bin, "git"), `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pid)}, String(process.pid)); setInterval(() => {}, 60000);\n`, { mode: 0o700 });
+    // A shell fixture writes its pid before the 1500 ms git deadline, which a Node startup can outrun on a loaded host.
+    await writeFile(join(bin, "git"), `#!/bin/sh\nprintf '%s' $$ > ${JSON.stringify(pid)}\nexec sleep 60\n`, { mode: 0o700 });
     const file = join(fx.project, "a.ts");
     await writeFile(file, "BAD");
     const start = Date.now();
